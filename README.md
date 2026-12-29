@@ -36,7 +36,7 @@ cncnet-tunnel --name "My Server"
     --tunnel-v2, --v2 [BOOL]           Enable V2 tunnel (default true)
     --log-level <LEVEL>                Log level (default warning)
     --announce-ipv4, --ipv4 [BOOL]     Announce IPv4 (default true)
-    --announce-ipv6, --ipv6 [BOOL]     Announce IPv6 (default true)
+    --announce-ipv6, --ipv6 [BOOL]     Announce IPv6 (default false)
     --max-packet-size <BYTES>          Max UDP payload (default 2048)
     --max-pings-global <N>             Global ping source limit (default 1024)
     --max-pings-per-ip <N>             Per-endpoint ping limit (default 20)

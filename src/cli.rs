@@ -149,7 +149,7 @@ struct Cli {
     log_level: LogLevel,
 
     /// Announce IPv6 address to master server
-    #[arg(long, visible_alias = "ipv6", action = ArgAction::Set, num_args = 0..=1, default_value_t = true,
+    #[arg(long, visible_alias = "ipv6", action = ArgAction::Set, num_args = 0..=1, default_value_t = false,
           default_missing_value = "true", value_parser = BoolishValueParser::new())]
     announce_ipv6: bool,
 
@@ -249,6 +249,8 @@ mod tests {
         assert_eq!(settings.log_level, LogLevel::Warning);
         assert!(settings.tunnel_v3_enabled && settings.tunnel_v2_enabled);
         assert!(settings.master_announce && settings.peer_to_peer);
+        assert!(settings.announce_ipv4);
+        assert!(!settings.announce_ipv6);
         assert_eq!(settings.stun_ports, [3478, 8054]);
         assert_eq!(
             settings.master_server_url,

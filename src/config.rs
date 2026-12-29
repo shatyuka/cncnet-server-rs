@@ -112,7 +112,7 @@ impl Default for Settings {
             tunnel_v2_enabled: true,
             log_level: LogLevel::Warning,
             announce_ipv4: true,
-            announce_ipv6: true,
+            announce_ipv6: false,
             max_packet_size: DEFAULT_MAX_PACKET_SIZE,
             max_pings_global: DEFAULT_MAX_PINGS_GLOBAL,
             max_pings_per_ip: DEFAULT_MAX_PINGS_PER_IP,
