@@ -1,0 +1,329 @@
+//! Peer-to-peer NAT traversal responder.
+
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use crate::clock::Clock;
+use crate::engine::IpCounter;
+use crate::protocol::Endpoint;
+use crate::protocol::stun;
+use crate::transport::{Backend, DatagramIo, DatagramSocket, RecvBatch, SendBatch, StopFlag};
+
+pub const COUNTER_RESET_SECS: u64 = 60;
+pub const MAX_REQUESTS_PER_IP: u32 = 20;
+pub const MAX_ADDRESSES_GLOBAL: usize = 5000;
+pub const BATCH: usize = 32;
+pub const MAX_DATAGRAM_SIZE: usize = 128;
+
+pub struct StunResponder {
+    clock: Clock,
+    requests: IpCounter,
+    window_start_secs: u64,
+}
+
+impl StunResponder {
+    pub fn new(clock: Clock) -> Self {
+        Self {
+            clock,
+            requests: IpCounter::default(),
+            window_start_secs: clock.now_secs(),
+        }
+    }
+
+    fn rotate_window(&mut self, now_secs: u64) {
+        if now_secs.saturating_sub(self.window_start_secs) >= COUNTER_RESET_SECS {
+            self.requests.clear();
+            self.window_start_secs = now_secs;
+        }
+    }
+
+    #[inline]
+    pub fn accept(&mut self, ip: IpAddr, now_secs: u64) -> bool {
+        self.rotate_window(now_secs);
+        if self.requests.len() >= MAX_ADDRESSES_GLOBAL && self.requests.get(ip) == 0 {
+            return false;
+        }
+        if self.requests.get(ip) >= MAX_REQUESTS_PER_IP {
+            return false;
+        }
+        self.requests.increment(ip);
+        true
+    }
+
+    #[cfg(test)]
+    pub fn per_ip(&self, ip: IpAddr) -> u32 {
+        self.requests.get(ip)
+    }
+}
+
+/// Builds a reply for `from` if `buf` is a valid request, filling padding with
+/// `random`. `from` must be the normalized remote endpoint.
+#[inline]
+pub fn reply_for(
+    buf: &[u8],
+    from: Endpoint,
+    random: impl FnOnce(&mut [u8]),
+) -> Option<[u8; stun::REPLY_LEN]> {
+    if !stun::is_request(buf) || !from.is_usable() {
+        return None;
+    }
+    let mut out = [0u8; stun::REPLY_LEN];
+    stun::build_reply(
+        crate::protocol::normalize_ip(from.ip),
+        from.port,
+        &mut out,
+        random,
+    );
+    Some(out)
+}
+
+#[derive(Default)]
+pub struct StunStats {
+    pub requests: std::sync::atomic::AtomicU64,
+    pub replies: std::sync::atomic::AtomicU64,
+}
+
+struct StunLoop<IO: DatagramIo> {
+    io: IO,
+    rx: RecvBatch,
+    tx: SendBatch,
+    responder: StunResponder,
+    stats: Arc<StunStats>,
+}
+
+impl<IO: DatagramIo> StunLoop<IO> {
+    fn step(&mut self) -> io::Result<()> {
+        self.io.poll(Duration::from_millis(20))?;
+        loop {
+            let count = match self.io.recv_batch(&mut self.rx) {
+                Ok(n) => n.min(self.rx.capacity()),
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                Err(err) if err.kind() == io::ErrorKind::ConnectionReset => continue,
+                Err(err) => return Err(err),
+            };
+            if count == 0 {
+                break;
+            }
+            let now = self.responder.clock.now_secs();
+            let mut replies = 0usize;
+            for index in 0..count {
+                let len = self.rx.slot_len(index);
+                let addr = self.rx.address(index);
+                let slot = &self.rx.slot(index)[..len];
+                if !stun::is_request(slot) {
+                    continue;
+                }
+                let from = Endpoint::from_socket_addr(addr);
+                if !from.is_usable() || !self.responder.accept(from.ip, now) {
+                    continue;
+                }
+                self.stats
+                    .requests
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if let Some(bytes) = reply_for(slot, from, fill_random) {
+                    let target = SocketAddr::new(addr.ip(), addr.port());
+                    if self.tx.push(&bytes, target) {
+                        replies += 1;
+                    }
+                }
+            }
+            if replies > 0 {
+                if let Ok(sent) = self.io.send_batch(&mut self.tx) {
+                    self.stats
+                        .replies
+                        .fetch_add(sent as u64, std::sync::atomic::Ordering::Relaxed);
+                }
+                self.tx.clear();
+            }
+            if count < self.rx.capacity() {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn fill_random(dst: &mut [u8]) {
+    if getrandom::fill(dst).is_err() {
+        for (i, b) in dst.iter_mut().enumerate() {
+            *b = (std::process::id() as u8).wrapping_add(i as u8);
+        }
+    }
+}
+
+pub struct StunServer {
+    pub port: u16,
+    pub stop: StopFlag,
+    pub stats: Arc<StunStats>,
+    thread: JoinHandle<()>,
+}
+
+impl StunServer {
+    pub fn stop_and_join(self) {
+        self.stop.stop();
+        let _ = self.thread.join();
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.thread.is_finished()
+    }
+}
+
+pub fn start(port: u16, clock: Clock) -> io::Result<StunServer> {
+    let socket = DatagramSocket::bind_dual_stack(port, Some(512 << 10), None)?;
+    let bound = socket.local_addr()?;
+    let stats = Arc::new(StunStats::default());
+    let stop = StopFlag::new();
+    let thread_stop = stop.clone();
+    let thread_stats = stats.clone();
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<io::Result<()>>(1);
+    let thread = std::thread::Builder::new()
+        .name(format!("cncnet-stun-{port}"))
+        .spawn(move || {
+            let mut rx = RecvBatch::new(MAX_DATAGRAM_SIZE, BATCH);
+            let tx = SendBatch::new(MAX_DATAGRAM_SIZE, BATCH);
+            let io = match Backend::new(socket, &mut rx, &tx) {
+                Ok(io) => {
+                    let _ = ready_tx.send(Ok(()));
+                    io
+                }
+                Err(err) => {
+                    let _ = ready_tx.send(Err(err));
+                    return;
+                }
+            };
+            let mut stun_loop = StunLoop {
+                io,
+                rx,
+                tx,
+                responder: StunResponder::new(clock),
+                stats: thread_stats,
+            };
+            while !thread_stop.is_stopped() {
+                if let Err(err) = stun_loop.step() {
+                    tracing::warn!(target: "cncnet_tunnel::runtime", error = %err, "STUN loop I/O error");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        })?;
+    match ready_rx.recv() {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            let _ = thread.join();
+            return Err(err);
+        }
+        Err(_) => {
+            return Err(io::Error::other("STUN thread failed to start"));
+        }
+    }
+    tracing::info!(target: "cncnet_tunnel::server", "PeerToPeer UDP server started on port {bound}.");
+    Ok(StunServer {
+        port: bound.port(),
+        stop,
+        stats,
+        thread,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv6Addr;
+
+    #[test]
+    fn reply_matches_known_ipv4_layout() {
+        let request = {
+            let mut r = [0u8; stun::REQUEST_LEN];
+            r[..2].copy_from_slice(&stun::MAGIC.to_be_bytes());
+            r
+        };
+        assert!(stun::is_request(&request));
+        let from = Endpoint::new("203.0.113.9".parse().unwrap(), 0x1234);
+        let reply = reply_for(&request, from, |pad| pad.fill(0xAB)).unwrap();
+        let mut expected = vec![203, 0, 113, 9, 0x12, 0x34];
+        for byte in &mut expected {
+            *byte ^= 0x20;
+        }
+        expected.extend_from_slice(&[0x66, 0x96]);
+        expected.extend(std::iter::repeat_n(0xAB, 32));
+        assert_eq!(&reply[..], &expected[..]);
+        assert_eq!(reply.len(), 40);
+    }
+
+    #[test]
+    fn reply_for_mapped_ipv4_uses_four_byte_address() {
+        let request = {
+            let mut r = [0u8; stun::REQUEST_LEN];
+            r[..2].copy_from_slice(&stun::MAGIC.to_be_bytes());
+            r
+        };
+        let v6_mapped: Ipv6Addr = "::ffff:198.51.100.7".parse().unwrap();
+        let from = Endpoint::new(IpAddr::V6(v6_mapped), 4242);
+        let reply = reply_for(&request, from, |pad| pad.fill(0)).unwrap();
+        let mut ip_bytes = [198u8, 51, 100, 7];
+        ip_bytes.iter_mut().for_each(|b| *b ^= 0x20);
+        assert_eq!(&reply[..4], &ip_bytes[..]);
+        assert_eq!(reply[4] ^ 0x20, (4242u16 >> 8) as u8);
+        assert_eq!(reply[5] ^ 0x20, 4242u16 as u8);
+        assert_eq!(&reply[6..8], &[0x66, 0x96]);
+        assert!(reply[36..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn reply_for_ipv6_uses_sixteen_byte_address() {
+        let request = {
+            let mut r = [0u8; stun::REQUEST_LEN];
+            r[..2].copy_from_slice(&stun::MAGIC.to_be_bytes());
+            r
+        };
+        let ip: Ipv6Addr = "2001:db8::7".parse().unwrap();
+        let reply = reply_for(&request, Endpoint::new(IpAddr::V6(ip), 1), |pad| pad.fill(0)).unwrap();
+        let mut first = ip.octets();
+        first.iter_mut().for_each(|b| *b ^= 0x20);
+        assert_eq!(&reply[..16], &first[..]);
+        assert_eq!(reply[16] ^ 0x20, 0);
+        assert_eq!(reply[17] ^ 0x20, 1);
+        assert_eq!(&reply[18..20], &[0x66, 0x96]);
+        assert!(reply[32..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn malformed_and_invalid_endpoints_get_no_reply() {
+        let mut request = [0u8; stun::REQUEST_LEN];
+        request[..2].copy_from_slice(&stun::MAGIC.to_be_bytes());
+        let public = Endpoint::new("8.8.8.8".parse().unwrap(), 1234);
+        assert!(reply_for(&request[..47], public, |_| {}).is_none());
+        assert!(
+            reply_for(
+                &request,
+                Endpoint::new("127.0.0.1".parse().unwrap(), 1234),
+                |_| {}
+            )
+            .is_none()
+        );
+        assert!(reply_for(&request, Endpoint::new("8.8.8.8".parse().unwrap(), 0), |_| {}).is_none());
+        let mut wrong = request;
+        wrong[1] = 0;
+        assert!(reply_for(&wrong, public, |_| {}).is_none());
+    }
+
+    #[test]
+    fn rate_limit_is_per_ip_and_resets_after_window() {
+        let clock = Clock::new();
+        let mut responder = StunResponder::new(clock);
+        let ip: IpAddr = "8.8.8.8".parse().unwrap();
+        let other: IpAddr = "8.8.4.4".parse().unwrap();
+        let now = responder.window_start_secs;
+        for _ in 0..MAX_REQUESTS_PER_IP {
+            assert!(responder.accept(ip, now));
+        }
+        assert!(!responder.accept(ip, now));
+        assert!(responder.accept(other, now));
+        assert!(responder.accept(ip, now + COUNTER_RESET_SECS));
+        assert_eq!(responder.per_ip(ip), 1);
+        assert_eq!(responder.per_ip(other), 0);
+    }
+}

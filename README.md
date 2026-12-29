@@ -1,0 +1,51 @@
+# cncnet-tunnel
+
+CnCNet tunnel server in Rust.
+
+## Ports
+
+- V2: UDP/TCP 50000
+- V3: UDP 50001
+- STUN: UDP 3478 and 8054
+
+## Build
+
+```sh
+cargo build --release
+cargo test
+```
+
+## Run
+
+```sh
+cncnet-tunnel --name "My Server"
+```
+
+```text
+-n, --name <NAME>                      Server name (required)
+    --tunnel-v3-port <PORT>            V3 tunnel UDP port (default 50001)
+    --tunnel-v2-port <PORT>            V2 tunnel UDP and HTTP port (default 50000)
+-m, --max-clients <N>                  Max tunnel clients (default 200)
+    --master-announce [BOOL]           Enable master heartbeats (default true)
+    --master-password <PASSWORD>       Master heartbeat password
+    --maintenance-password <PASSWORD>  Maintenance password
+    --master-server-url <URL>          Master announce endpoint
+-i, --ip-limit <N>                     Per-IP limit (default 8)
+    --peer-to-peer [BOOL]              Enable STUN (UDP 3478 and 8054, default true)
+    --tunnel-v3, --v3 [BOOL]           Enable V3 tunnel (default true)
+    --tunnel-v2, --v2 [BOOL]           Enable V2 tunnel (default true)
+    --log-level <LEVEL>                Log level (default warning)
+    --announce-ipv4, --ipv4 [BOOL]     Announce IPv4 (default true)
+    --announce-ipv6, --ipv6 [BOOL]     Announce IPv6 (default true)
+    --max-packet-size <BYTES>          Max UDP payload (default 2048)
+    --max-pings-global <N>             Global ping source limit (default 1024)
+    --max-pings-per-ip <N>             Per-endpoint ping limit (default 20)
+    --master-announce-interval <SECS>  Heartbeat/cleanup interval (default 60)
+-t, --client-timeout <SECS>            Client timeout (default 60)
+-h, --help                             Print help
+-V, --version                          Print version
+```
+
+## License
+
+This project is licensed under the GNU General Public License v3.0. See [LICENSE](LICENSE) for details.

@@ -1,0 +1,419 @@
+//! Command line interface.
+
+use clap::builder::BoolishValueParser;
+use clap::{ArgAction, Parser, value_parser};
+
+use crate::config::{
+    DEFAULT_CLIENT_TIMEOUT, DEFAULT_IP_LIMIT, DEFAULT_MASTER_ANNOUNCE_INTERVAL, DEFAULT_MASTER_SERVER_URL,
+    DEFAULT_MAX_CLIENTS, DEFAULT_MAX_PACKET_SIZE, DEFAULT_MAX_PINGS_GLOBAL, DEFAULT_MAX_PINGS_PER_IP,
+    DEFAULT_TUNNEL_V2_PORT, DEFAULT_TUNNEL_V3_PORT, LogLevel, Settings,
+};
+
+#[derive(Debug)]
+pub enum CliOutcome {
+    Run(Settings),
+    Help(String),
+    Version(String),
+}
+
+pub fn parse(args: &[String]) -> Result<CliOutcome, String> {
+    parse_with(args, true)
+}
+
+fn parse_with(args: &[String], check_ip_support: bool) -> Result<CliOutcome, String> {
+    let argv = std::iter::once("cncnet-tunnel".to_string()).chain(args.iter().cloned());
+    let cli = match Cli::try_parse_from(argv) {
+        Ok(cli) => cli,
+        Err(err) => {
+            return match err.kind() {
+                clap::error::ErrorKind::DisplayHelp => Ok(CliOutcome::Help(err.to_string())),
+                clap::error::ErrorKind::DisplayVersion => Ok(CliOutcome::Version(err.to_string())),
+                _ => Err(err.to_string()),
+            };
+        }
+    };
+    let settings: Settings = cli.into();
+    settings.validate()?;
+    if check_ip_support {
+        if settings.announce_ipv6 && !ipv6_supported() {
+            return Err(
+                "--announce-ipv6 is not supported on this system; set --announce-ipv6 false".to_string(),
+            );
+        }
+        if settings.announce_ipv4 && !ipv4_supported() {
+            return Err(
+                "--announce-ipv4 is not supported on this system; set --announce-ipv4 false".to_string(),
+            );
+        }
+    }
+    Ok(CliOutcome::Run(settings))
+}
+
+fn parse_log_level(value: &str) -> Result<LogLevel, String> {
+    LogLevel::from_name(value).ok_or_else(|| {
+        format!(
+            "invalid log level '{value}'; expected one of: trace, debug, info, warning, error, critical, none"
+        )
+    })
+}
+
+fn parse_master_url(value: &str) -> Result<String, String> {
+    let parsed = url::Url::parse(value).map_err(|e| format!("invalid master server URL '{value}': {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!(
+            "invalid master server URL '{value}': only http and https are supported"
+        ));
+    }
+    Ok(value.to_string())
+}
+
+#[derive(Debug, Parser)]
+#[command(name = "cncnet-tunnel", version, about = "CnCNet tunnel server")]
+struct Cli {
+    /// Name of the server
+    #[arg(short, long, value_name = "NAME")]
+    name: String,
+
+    /// Port used for the V3 tunnel server
+    #[arg(
+        long = "tunnel-v3-port",
+        value_name = "PORT",
+        default_value_t = DEFAULT_TUNNEL_V3_PORT,
+        value_parser = value_parser!(u16).range(1024..=65534)
+    )]
+    tunnel_v3_port: u16,
+
+    /// Port used for the V2 tunnel server
+    #[arg(
+        long,
+        value_name = "PORT",
+        default_value_t = DEFAULT_TUNNEL_V2_PORT,
+        value_parser = value_parser!(u16).range(1024..=65534)
+    )]
+    tunnel_v2_port: u16,
+
+    /// Maximum clients allowed on the tunnel server
+    #[arg(
+        short = 'm',
+        long,
+        value_name = "N",
+        default_value_t = DEFAULT_MAX_CLIENTS as u64,
+        value_parser = value_parser!(u64).range(2..)
+    )]
+    max_clients: u64,
+
+    /// Register to master server
+    #[arg(long, action = ArgAction::Set, num_args = 0..=1, default_value_t = true,
+          default_missing_value = "true", value_parser = BoolishValueParser::new())]
+    master_announce: bool,
+
+    /// Master password
+    #[arg(long, value_name = "PASSWORD", default_value = "", allow_hyphen_values = true)]
+    master_password: String,
+
+    /// Maintenance password
+    #[arg(long, value_name = "PASSWORD", default_value = "", allow_hyphen_values = true)]
+    maintenance_password: String,
+
+    /// Master server URL
+    #[arg(long, value_name = "URL", default_value = DEFAULT_MASTER_SERVER_URL, value_parser = parse_master_url)]
+    master_server_url: String,
+
+    /// Maximum clients allowed per IP address
+    #[arg(
+        short = 'i',
+        long,
+        value_name = "N",
+        default_value_t = DEFAULT_IP_LIMIT as u64,
+        value_parser = value_parser!(u64).range(1..=u64::from(u32::MAX))
+    )]
+    ip_limit: u64,
+
+    /// Enable STUN NAT traversal server (UDP 8054 & 3478)
+    #[arg(long, action = ArgAction::Set, num_args = 0..=1, default_value_t = true,
+          default_missing_value = "true", value_parser = BoolishValueParser::new())]
+    peer_to_peer: bool,
+
+    /// Enable the V3 tunnel server
+    #[arg(long, visible_alias = "v3", action = ArgAction::Set, num_args = 0..=1, default_value_t = true,
+          default_missing_value = "true", value_parser = BoolishValueParser::new())]
+    tunnel_v3: bool,
+
+    /// Enable the V2 tunnel server
+    #[arg(long, visible_alias = "v2", action = ArgAction::Set, num_args = 0..=1, default_value_t = true,
+          default_missing_value = "true", value_parser = BoolishValueParser::new())]
+    tunnel_v2: bool,
+
+    /// Log level
+    #[arg(long, value_name = "LEVEL", default_value = "warning", value_parser = parse_log_level)]
+    log_level: LogLevel,
+
+    /// Announce IPv6 address to master server
+    #[arg(long, visible_alias = "ipv6", action = ArgAction::Set, num_args = 0..=1, default_value_t = true,
+          default_missing_value = "true", value_parser = BoolishValueParser::new())]
+    announce_ipv6: bool,
+
+    /// Announce IPv4 address to master server
+    #[arg(long, visible_alias = "ipv4", action = ArgAction::Set, num_args = 0..=1, default_value_t = true,
+          default_missing_value = "true", value_parser = BoolishValueParser::new())]
+    announce_ipv4: bool,
+
+    /// Maximum accepted packet size
+    #[arg(
+        long,
+        value_name = "BYTES",
+        default_value_t = DEFAULT_MAX_PACKET_SIZE as u64,
+        value_parser = value_parser!(u64).range(512..=u64::from(u32::MAX))
+    )]
+    max_packet_size: u64,
+
+    /// Maximum accepted ping requests globally
+    #[arg(long, value_name = "N", default_value_t = DEFAULT_MAX_PINGS_GLOBAL)]
+    max_pings_global: u16,
+
+    /// Maximum accepted ping requests per IP
+    #[arg(long, value_name = "N", default_value_t = DEFAULT_MAX_PINGS_PER_IP)]
+    max_pings_per_ip: u16,
+
+    /// Master server announce interval in seconds
+    #[arg(long, value_name = "SECS", default_value_t = DEFAULT_MASTER_ANNOUNCE_INTERVAL,
+          value_parser = value_parser!(u16).range(1..=3600))]
+    master_announce_interval: u16,
+
+    /// Client timeout in seconds
+    #[arg(short = 't', long, value_name = "SECS", default_value_t = DEFAULT_CLIENT_TIMEOUT,
+          value_parser = value_parser!(u64).range(30..))]
+    client_timeout: u64,
+}
+
+impl From<Cli> for Settings {
+    fn from(cli: Cli) -> Self {
+        Self {
+            name: cli.name,
+            tunnel_v3_port: cli.tunnel_v3_port,
+            tunnel_v2_port: cli.tunnel_v2_port,
+            max_clients: cli.max_clients as usize,
+            master_announce: cli.master_announce,
+            master_password: cli.master_password,
+            maintenance_password: cli.maintenance_password,
+            master_server_url: cli.master_server_url,
+            ip_limit: cli.ip_limit as usize,
+            peer_to_peer: cli.peer_to_peer,
+            tunnel_v3_enabled: cli.tunnel_v3,
+            tunnel_v2_enabled: cli.tunnel_v2,
+            log_level: cli.log_level,
+            announce_ipv4: cli.announce_ipv4,
+            announce_ipv6: cli.announce_ipv6,
+            max_packet_size: cli.max_packet_size as usize,
+            max_pings_global: cli.max_pings_global,
+            max_pings_per_ip: cli.max_pings_per_ip,
+            master_announce_interval: cli.master_announce_interval,
+            client_timeout: cli.client_timeout,
+            stun_ports: crate::config::DEFAULT_STUN_PORTS,
+        }
+    }
+}
+
+fn ipv6_supported() -> bool {
+    std::net::UdpSocket::bind("[::]:0").is_ok()
+}
+
+fn ipv4_supported() -> bool {
+    std::net::UdpSocket::bind("0.0.0.0:0").is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(items: &[&str]) -> Result<Settings, String> {
+        let args: Vec<String> = items.iter().map(|s| s.to_string()).collect();
+        match parse_with(&args, false)? {
+            CliOutcome::Run(settings) => Ok(settings),
+            CliOutcome::Help(_) | CliOutcome::Version(_) => Err("not a run outcome".to_string()),
+        }
+    }
+
+    #[test]
+    fn defaults_are_sane() {
+        let settings = run(&["--name", "DEV"]).unwrap();
+        assert_eq!(settings.tunnel_v3_port, 50001);
+        assert_eq!(settings.tunnel_v2_port, 50000);
+        assert_eq!(settings.max_clients, 200);
+        assert_eq!(settings.ip_limit, 8);
+        assert_eq!(settings.max_packet_size, 2048);
+        assert_eq!(settings.max_pings_global, 1024);
+        assert_eq!(settings.max_pings_per_ip, 20);
+        assert_eq!(settings.master_announce_interval, 60);
+        assert_eq!(settings.client_timeout, 60);
+        assert_eq!(settings.log_level, LogLevel::Warning);
+        assert!(settings.tunnel_v3_enabled && settings.tunnel_v2_enabled);
+        assert!(settings.master_announce && settings.peer_to_peer);
+        assert_eq!(settings.stun_ports, [3478, 8054]);
+        assert_eq!(
+            settings.master_server_url,
+            "https://cncnet.org/api/v1/master-announce"
+        );
+    }
+
+    #[test]
+    fn long_and_short_options_parse() {
+        let settings = run(&[
+            "-n",
+            "Standard",
+            "--tunnel-v3-port",
+            "51001",
+            "--tunnel-v2-port",
+            "51000",
+            "-m",
+            "250",
+            "--tunnel-v2",
+            "false",
+            "-i",
+            "10",
+            "--max-packet-size",
+            "4096",
+            "--max-pings-global",
+            "100",
+            "--max-pings-per-ip",
+            "5",
+            "--master-announce-interval",
+            "15",
+            "-t",
+            "90",
+            "--log-level",
+            "debug",
+            "--master-password",
+            "mpw",
+            "--maintenance-password",
+            "maint",
+            "--master-announce",
+            "false",
+            "--peer-to-peer",
+            "false",
+        ])
+        .unwrap();
+        assert_eq!(settings.name, "Standard");
+        assert_eq!(settings.tunnel_v3_port, 51001);
+        assert_eq!(settings.tunnel_v2_port, 51000);
+        assert_eq!(settings.max_clients, 250);
+        assert!(!settings.master_announce && !settings.peer_to_peer);
+        assert!(!settings.tunnel_v2_enabled && settings.tunnel_v3_enabled);
+        assert_eq!(settings.ip_limit, 10);
+        assert_eq!(settings.max_packet_size, 4096);
+        assert_eq!(settings.max_pings_global, 100);
+        assert_eq!(settings.max_pings_per_ip, 5);
+        assert_eq!(settings.master_announce_interval, 15);
+        assert_eq!(settings.client_timeout, 90);
+        assert_eq!(settings.log_level, LogLevel::Debug);
+        assert_eq!(settings.master_password, "mpw");
+        assert_eq!(settings.maintenance_password, "maint");
+    }
+
+    #[test]
+    fn boolean_options_accept_bare_and_explicit_values() {
+        let enabled = run(&[
+            "--name",
+            "x",
+            "--tunnel-v3",
+            "false",
+            "--tunnel-v2",
+            "true",
+            "--announce-ipv4",
+            "false",
+            "--announce-ipv6",
+            "false",
+            "--master-announce=false",
+            "--peer-to-peer=true",
+        ])
+        .unwrap();
+        assert!(!enabled.tunnel_v3_enabled && enabled.tunnel_v2_enabled);
+        assert!(!enabled.announce_ipv4 && !enabled.announce_ipv6);
+        assert!(!enabled.master_announce && enabled.peer_to_peer);
+
+        let bare = run(&[
+            "--name",
+            "x",
+            "--peer-to-peer",
+            "--master-announce=false",
+            "--tunnel-v2",
+            "false",
+        ])
+        .unwrap();
+        assert!(!bare.master_announce && bare.peer_to_peer);
+        assert!(!bare.tunnel_v2_enabled && bare.tunnel_v3_enabled);
+
+        let aliases = run(&[
+            "--name", "x", "--v2", "false", "--v3", "false", "--ipv4", "false", "--ipv6", "false",
+        ])
+        .unwrap();
+        assert!(!aliases.tunnel_v2_enabled && !aliases.tunnel_v3_enabled);
+        assert!(!aliases.announce_ipv4 && !aliases.announce_ipv6);
+    }
+
+    #[test]
+    fn validation_rejects_bad_values() {
+        assert!(run(&[]).is_err());
+        assert!(run(&["--name", ""]).is_err());
+        assert!(run(&["--name", "a;b"]).unwrap_err().contains(';'));
+        assert!(run(&["--name", "x", "--tunnel-v3-port", "1023"]).is_err());
+        assert!(run(&["--name", "x", "--tunnel-v3-port", "65535"]).is_err());
+        assert!(run(&["--name", "x", "-m", "1"]).is_err());
+        assert!(run(&["--name", "x", "-i", "0"]).is_err());
+        assert!(run(&["--name", "x", "--max-packet-size", "511"]).is_err());
+        assert!(run(&["--name", "x", "-t", "29"]).is_err());
+        assert!(run(&["--name", "x", "--master-announce-interval", "0"]).is_err());
+        assert!(
+            run(&[
+                "--name",
+                "x",
+                "--tunnel-v3",
+                "false",
+                "--tunnel-v2",
+                "false",
+                "--peer-to-peer",
+                "false",
+            ])
+            .unwrap_err()
+            .contains("No tunnel or peer to peer enabled.")
+        );
+        assert!(run(&["--name", "x", "extra"]).is_err());
+        assert!(run(&["--name", "x", "--max-pings-global", "70000"]).is_err());
+        assert!(run(&["--name", "x", "--log-level", "Bad"]).is_err());
+        assert!(run(&["--name", "x", "--master-server-url", "notaurl"]).is_err());
+        assert!(run(&["--name", "x", "--master-server-url", "ftp://example.com/"]).is_err());
+        assert!(run(&["--name", "x", "-m", "1"]).is_err());
+        assert!(run(&["--name", "x", "-m", "32767"]).is_ok());
+        assert!(
+            run(&[
+                "--name",
+                "x",
+                "--master-password",
+                "-pw",
+                "--maintenance-password",
+                "-maint"
+            ])
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn log_levels_help_and_version() {
+        for level in LogLevel::NAMES {
+            assert_eq!(
+                parse_log_level(&level.to_ascii_lowercase()).unwrap(),
+                parse_log_level(&level.to_ascii_uppercase()).unwrap()
+            );
+        }
+        assert!(parse_log_level("info").is_ok());
+        let args = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(matches!(
+            parse(&args(&["--name", "x", "--help"])).unwrap(),
+            CliOutcome::Help(_)
+        ));
+        assert!(matches!(
+            parse(&args(&["--version"])).unwrap(),
+            CliOutcome::Version(_)
+        ));
+    }
+}
