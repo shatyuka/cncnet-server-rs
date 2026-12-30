@@ -69,6 +69,7 @@ pub struct DataPlaneLoop<E: Engine, IO: DatagramIo> {
     io: IO,
     rx: RecvBatch,
     tx: SendBatch,
+    max_packet_size: usize,
     dual_stack: bool,
 }
 
@@ -87,6 +88,7 @@ impl<E: Engine, IO: DatagramIo> DataPlaneLoop<E, IO> {
             io,
             rx,
             tx,
+            max_packet_size,
             dual_stack,
         })
     }
@@ -109,6 +111,9 @@ impl<E: Engine, IO: DatagramIo> DataPlaneLoop<E, IO> {
                 continue;
             };
             let len = self.rx.slot_len(index);
+            if len > self.max_packet_size {
+                continue;
+            }
             let action = self
                 .engine
                 .handle(&self.rx.slot(index)[..len], endpoint, now_secs);

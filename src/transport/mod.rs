@@ -148,7 +148,9 @@ pub struct RecvBatch {
 
 impl RecvBatch {
     pub fn new(max_packet_size: usize, capacity: usize) -> Self {
-        let slot_size = max_packet_size.clamp(128, MAX_DATAGRAM);
+        // One byte beyond the accepted limit makes an oversized datagram
+        // distinguishable by length even if the OS reports no truncation flag.
+        let slot_size = max_packet_size.saturating_add(1).clamp(1, MAX_DATAGRAM);
         Self {
             data: vec![0u8; slot_size * capacity].into_boxed_slice(),
             slot_size,

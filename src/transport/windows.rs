@@ -40,9 +40,10 @@ impl Backend {
         let mut received = 0usize;
         while received < rx.capacity() {
             let slot = rx.slot_mut(received);
+            let slot_len = slot.len();
             // SAFETY: MaybeUninit<u8> has the same layout as u8.
             let uninit: &mut [MaybeUninit<u8>] =
-                unsafe { std::slice::from_raw_parts_mut(slot.as_mut_ptr().cast(), slot.len()) };
+                unsafe { std::slice::from_raw_parts_mut(slot.as_mut_ptr().cast(), slot_len) };
             match self.socket.raw().recv_from(uninit) {
                 Ok((len, addr)) => {
                     if let Some(addr) = addr.as_socket() {
@@ -53,6 +54,16 @@ impl Backend {
                 }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
                 Err(err) if err.kind() == io::ErrorKind::ConnectionReset => continue,
+                Err(err)
+                    if err.raw_os_error()
+                        == Some(windows_sys::Win32::Networking::WinSock::WSAEMSGSIZE as i32) =>
+                {
+                    // A truncated datagram was consumed; report an oversized placeholder
+                    // so the caller drops it by length instead of retrying the read.
+                    rx.set_len(received, slot_len);
+                    rx.set_address(received, "0.0.0.0:0".parse().unwrap());
+                    received += 1;
+                }
                 Err(err) => return Err(err),
             }
         }

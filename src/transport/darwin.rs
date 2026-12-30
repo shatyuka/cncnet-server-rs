@@ -271,4 +271,29 @@ mod tests {
             "::1"
         );
     }
+
+    #[test]
+    fn datagrams_over_max_packet_size_keep_a_distinguishable_length() {
+        let Ok(socket) = DatagramSocket::bind_dual_stack(0, None, None) else {
+            eprintln!("skipping: IPv6 unavailable on this host");
+            return;
+        };
+        let port = socket.local_addr().unwrap().port();
+        let mut rx = RecvBatch::new(128, 4);
+        let tx = SendBatch::new(128, 4);
+        let mut io = Backend::new(socket, &mut rx, &tx).unwrap();
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let payload = [0x5a; 200];
+        sender.send_to(&payload, ("127.0.0.1", port)).unwrap();
+        io.poll(std::time::Duration::from_millis(200)).unwrap();
+        assert_eq!(io.recv_batch(&mut rx).unwrap(), 1);
+        assert_eq!(rx.slot_len(0), 129);
+        assert!(rx.slot_len(0) > 128);
+        let exact = [0x3c; 128];
+        sender.send_to(&exact, ("127.0.0.1", port)).unwrap();
+        io.poll(std::time::Duration::from_millis(200)).unwrap();
+        assert_eq!(io.recv_batch(&mut rx).unwrap(), 1);
+        assert_eq!(rx.slot_len(0), 128);
+        assert_eq!(&rx.slot(0)[..rx.slot_len(0)], exact);
+    }
 }

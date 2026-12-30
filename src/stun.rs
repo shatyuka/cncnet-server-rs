@@ -112,6 +112,9 @@ impl<IO: DatagramIo> StunLoop<IO> {
             let mut replies = 0usize;
             for index in 0..count {
                 let len = self.rx.slot_len(index);
+                if len > MAX_DATAGRAM_SIZE {
+                    continue;
+                }
                 let addr = self.rx.address(index);
                 let slot = &self.rx.slot(index)[..len];
                 if !stun::is_request(slot) {
