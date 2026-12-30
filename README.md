@@ -1,4 +1,4 @@
-# cncnet-tunnel
+# cncnet-server
 
 CnCNet tunnel server in Rust.
 
@@ -21,7 +21,7 @@ cargo test
 ## Run
 
 ```sh
-cncnet-tunnel --name "My Server"
+cncnet-server --name "My Server"
 ```
 
 ```text

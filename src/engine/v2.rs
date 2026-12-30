@@ -86,7 +86,7 @@ impl Engine for V2Engine {
                 if let Some(len) = self.pings.try_accept(from.ip, now_secs) {
                     return Action::Echo(len);
                 }
-                tracing::warn!(target: "cncnet_tunnel::server", "Ping limit reached.");
+                tracing::warn!(target: "cncnet_server::server", "Ping limit reached.");
             }
             return Action::None;
         }

@@ -23,7 +23,7 @@ pub fn parse(args: &[String]) -> Result<CliOutcome, String> {
 }
 
 fn parse_with(args: &[String], check_ip_support: bool) -> Result<CliOutcome, String> {
-    let argv = std::iter::once("cncnet-tunnel".to_string()).chain(args.iter().cloned());
+    let argv = std::iter::once("cncnet-server".to_string()).chain(args.iter().cloned());
     let cli = match Cli::try_parse_from(argv) {
         Ok(cli) => cli,
         Err(err) => {
@@ -70,7 +70,7 @@ fn parse_master_url(value: &str) -> Result<String, String> {
 }
 
 #[derive(Debug, Parser)]
-#[command(name = "cncnet-tunnel", version, about = "CnCNet tunnel server")]
+#[command(name = "cncnet-server", version, about = "CnCNet server")]
 struct Cli {
     /// Name of the server
     #[arg(short, long, value_name = "NAME")]

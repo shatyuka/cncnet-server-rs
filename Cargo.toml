@@ -1,13 +1,13 @@
 [package]
-name = "cncnet-tunnel"
+name = "cncnet-server"
 version = "0.1.0"
 edition = "2024"
 description = "CnCNet tunnel, relay and STUN server"
 license = "GPL-3.0-only"
-default-run = "cncnet-tunnel"
+default-run = "cncnet-server"
 
 [[bin]]
-name = "cncnet-tunnel"
+name = "cncnet-server"
 path = "src/main.rs"
 
 [dependencies]

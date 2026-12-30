@@ -155,7 +155,7 @@ impl<E: Engine, IO: DatagramIo> DataPlaneLoop<E, IO> {
                     }
                 }
                 Err(err) => {
-                    tracing::debug!(target: "cncnet_tunnel::transport", error = %err, "batch send failed");
+                    tracing::debug!(target: "cncnet_server::transport", error = %err, "batch send failed");
                     break;
                 }
             }
@@ -417,7 +417,7 @@ where
                     thread_stats.io_errors.fetch_add(1, Ordering::Relaxed);
                     if last_error_log.elapsed() >= Duration::from_secs(1) {
                         last_error_log = Instant::now();
-                        tracing::warn!(target: "cncnet_tunnel::transport", error = %err, "datagram loop I/O error");
+                        tracing::warn!(target: "cncnet_server::transport", error = %err, "datagram loop I/O error");
                     }
                     thread::sleep(Duration::from_millis(2));
                     continue;
@@ -477,7 +477,7 @@ pub fn start_v3(settings: &Settings, shared: &Arc<Shared>) -> io::Result<Datapat
         dual_stack,
     )?;
     tracing::info!(
-        target: "cncnet_tunnel::server",
+        target: "cncnet_server::server",
         "V3 Tunnel UDP server started on port {port} ({}).",
         if dual_stack { "dual-stack" } else { "IPv4-only" }
     );
@@ -508,7 +508,7 @@ pub fn start_v4(settings: &Settings, shared: &Arc<Shared>) -> io::Result<Datapat
         dual_stack,
     )?;
     tracing::info!(
-        target: "cncnet_tunnel::server",
+        target: "cncnet_server::server",
         "V4 matchmaking UDP server started on port {port} ({}).",
         if dual_stack { "dual-stack" } else { "IPv4-only" }
     );
@@ -539,7 +539,7 @@ pub fn start_v2(settings: &Settings, shared: &Arc<Shared>) -> io::Result<Datapat
         dual_stack,
     )?;
     tracing::info!(
-        target: "cncnet_tunnel::server",
+        target: "cncnet_server::server",
         "V2 Tunnel UDP server started on port {port} ({}).",
         if dual_stack { "dual-stack" } else { "IPv4-only" }
     );
@@ -614,7 +614,7 @@ fn run_services(
         crate::host::install_signal_handlers(shutdown.clone())
             .map_err(|e| format!("failed to install signal handlers: {e}"))?;
     }
-    tracing::info!(target: "cncnet_tunnel::server", "Server {} starting.", settings.name);
+    tracing::info!(target: "cncnet_server::server", "Server {} starting.", settings.name);
     let shared = Shared::new(settings.clone(), shutdown.clone());
 
     guard.v2 = if settings.tunnel_v2_enabled {
@@ -659,7 +659,7 @@ fn run_services(
         match stun::start(settings.stun_port, Clock::new()) {
             Ok(server) => guard.stun.push(server),
             Err(err) => {
-                tracing::error!(target: "cncnet_tunnel::server", "PeerToPeer UDP server failed on port {}: {err}", settings.stun_port)
+                tracing::error!(target: "cncnet_server::server", "PeerToPeer UDP server failed on port {}: {err}", settings.stun_port)
             }
         }
     }
@@ -724,7 +724,7 @@ fn run_services(
         guard.heartbeat = Some(handle);
     }
 
-    tracing::info!(target: "cncnet_tunnel::server", "Server {} started.", settings.name);
+    tracing::info!(target: "cncnet_server::server", "Server {} started.", settings.name);
     crate::host::notify_ready();
 
     loop {
@@ -747,11 +747,11 @@ fn run_services(
         }
         thread::sleep(Duration::from_millis(25));
     }
-    tracing::info!(target: "cncnet_tunnel::server", "Server {} stopping.", settings.name);
+    tracing::info!(target: "cncnet_server::server", "Server {} stopping.", settings.name);
     crate::host::notify_stopping();
 
     let thread_error = guard.stop_all();
-    tracing::info!(target: "cncnet_tunnel::server", "Server {} stopped.", settings.name);
+    tracing::info!(target: "cncnet_server::server", "Server {} stopped.", settings.name);
     if thread_error {
         Err("a data-plane thread panicked".to_string())
     } else {

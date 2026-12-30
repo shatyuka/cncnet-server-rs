@@ -227,10 +227,10 @@ impl ControlContext {
             });
         if valid {
             self.maintenance.store(true);
-            tracing::warn!(target: "cncnet_tunnel::server", "Maintenance mode enabled by {peer}.");
+            tracing::warn!(target: "cncnet_server::server", "Maintenance mode enabled by {peer}.");
             return HttpResponse::status(200);
         }
-        tracing::warn!(target: "cncnet_tunnel::server", "Invalid Maintenance mode request by {peer}.");
+        tracing::warn!(target: "cncnet_server::server", "Invalid Maintenance mode request by {peer}.");
         HttpResponse::status(401)
     }
 
@@ -263,7 +263,7 @@ impl ControlContext {
         }
         match self.datapath.reserve_lobby(requested, peer) {
             Reservation::Granted(ids) => {
-                tracing::info!(target: "cncnet_tunnel::server", "New V2 lobby from host {peer} with {requested} clients.");
+                tracing::info!(target: "cncnet_server::server", "New V2 lobby from host {peer} with {requested} clients.");
                 let body = format!(
                     "[{}]",
                     ids.iter().map(|id| id.to_string()).collect::<Vec<_>>().join(",")
@@ -330,13 +330,13 @@ fn open_listener(port: u16, force_ipv4: bool) -> io::Result<(Socket, bool)> {
         Ok(socket) => Ok((socket, true)),
         Err(err) if crate::transport::should_fallback_to_ipv4(&err) => {
             tracing::warn!(
-                target: "cncnet_tunnel::runtime",
+                target: "cncnet_server::runtime",
                 error = %err,
                 "IPv6 dual-stack TCP bind failed; falling back to IPv4-only"
             );
             let socket = bind_tcp_ipv4_only(port).map_err(|v4_err| {
                 tracing::warn!(
-                    target: "cncnet_tunnel::runtime",
+                    target: "cncnet_server::runtime",
                     error = %v4_err,
                     "IPv4-only TCP bind failed after IPv6 fallback"
                 );
@@ -371,14 +371,14 @@ fn bind_and_serve(
             {
                 Ok(runtime) => runtime,
                 Err(err) => {
-                    tracing::error!(target: "cncnet_tunnel::runtime", error = %err, "failed to start HTTP runtime");
+                    tracing::error!(target: "cncnet_server::runtime", error = %err, "failed to start HTTP runtime");
                     return;
                 }
             };
             runtime.block_on(serve(std_listener, context, thread_stop));
         })?;
     tracing::info!(
-        target: "cncnet_tunnel::server",
+        target: "cncnet_server::server",
         "V2 Tunnel http server started on port {bound_port} ({family})."
     );
     Ok(HttpServer {
@@ -443,7 +443,7 @@ async fn serve(
     let listener = match tokio::net::TcpListener::from_std(std_listener) {
         Ok(listener) => listener,
         Err(err) => {
-            tracing::error!(target: "cncnet_tunnel::runtime", error = %err, "failed to register HTTP listener");
+            tracing::error!(target: "cncnet_server::runtime", error = %err, "failed to register HTTP listener");
             return;
         }
     };
@@ -465,7 +465,7 @@ async fn serve(
                         });
                     }
                     Err(err) => {
-                        tracing::warn!(target: "cncnet_tunnel::runtime", error = %err, "HTTP accept error");
+                        tracing::warn!(target: "cncnet_server::runtime", error = %err, "HTTP accept error");
                         tokio::time::sleep(Duration::from_millis(20)).await;
                     }
                 }
@@ -516,7 +516,7 @@ async fn serve_connection(
         }
     };
     if let Err(err) = result {
-        tracing::debug!(target: "cncnet_tunnel::runtime", error = %err, "HTTP connection ended");
+        tracing::debug!(target: "cncnet_server::runtime", error = %err, "HTTP connection ended");
     }
 }
 

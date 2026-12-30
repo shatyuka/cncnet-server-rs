@@ -142,12 +142,12 @@ impl V3Engine {
         }
         self.last_command_secs = now_secs;
         if !constant_time_eq(frame.digest, expected) {
-            tracing::warn!(target: "cncnet_tunnel::server", "Invalid Maintenance mode request");
+            tracing::warn!(target: "cncnet_server::server", "Invalid Maintenance mode request");
             return;
         }
         if let Some(Command::Maintenance) = frame.command {
             let enabled = self.maintenance.toggle();
-            tracing::warn!(target: "cncnet_tunnel::server", maintenance = enabled, "Maintenance mode changed");
+            tracing::warn!(target: "cncnet_server::server", maintenance = enabled, "Maintenance mode changed");
         }
     }
 }

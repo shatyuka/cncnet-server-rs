@@ -63,7 +63,7 @@ pub mod windows_service_host {
 
     use super::*;
 
-    pub const SERVICE_NAME: &str = "CnCNetTunnel";
+    pub const SERVICE_NAME: &str = "CnCNetServer";
 
     windows_service::define_windows_service!(ffi_service_main, service_main);
 

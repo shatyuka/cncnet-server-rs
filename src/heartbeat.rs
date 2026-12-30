@@ -100,7 +100,7 @@ impl HttpAnnouncer {
             .timeout_global(Some(HEARTBEAT_TIMEOUT))
             .timeout_connect(Some(HEARTBEAT_CONNECT_TIMEOUT))
             .timeout_per_read(Some(HEARTBEAT_READ_TIMEOUT))
-            .user_agent(format!("cncnet-tunnel/{}", env!("CARGO_PKG_VERSION")));
+            .user_agent(format!("cncnet-server/{}", env!("CARGO_PKG_VERSION")));
         if let Some(family) = ip_family {
             config = config.ip_family(family);
         }
@@ -338,13 +338,13 @@ pub fn run_with_family<F>(
             }
             match announcer.announce(&url) {
                 Ok(body) => {
-                    tracing::info!(target: "cncnet_tunnel::server", version, "Tunnel Heartbeat sent.");
+                    tracing::info!(target: "cncnet_server::server", version, "Tunnel Heartbeat sent.");
                     if !is_ok_response(&body) {
-                        tracing::error!(target: "cncnet_tunnel::server", version, "MasterServer error:\n{body}");
+                        tracing::error!(target: "cncnet_server::server", version, "MasterServer error:\n{body}");
                     }
                 }
                 Err(err) => {
-                    tracing::error!(target: "cncnet_tunnel::server", version, "Tunnel Heartbeat error: {err}");
+                    tracing::error!(target: "cncnet_server::server", version, "Tunnel Heartbeat error: {err}");
                 }
             }
             if shutdown.requested() {

@@ -216,7 +216,7 @@ pub fn start(port: u16, clock: Clock) -> io::Result<StunServer> {
             };
             while !thread_stop.is_stopped() {
                 if let Err(err) = stun_loop.step() {
-                    tracing::warn!(target: "cncnet_tunnel::runtime", error = %err, "STUN loop I/O error");
+                    tracing::warn!(target: "cncnet_server::runtime", error = %err, "STUN loop I/O error");
                     std::thread::sleep(Duration::from_millis(10));
                 }
             }
@@ -232,7 +232,7 @@ pub fn start(port: u16, clock: Clock) -> io::Result<StunServer> {
         }
     }
     tracing::info!(
-        target: "cncnet_tunnel::server",
+        target: "cncnet_server::server",
         "PeerToPeer UDP server started on port {bound} ({}).",
         if dual_stack { "dual-stack" } else { "IPv4-only" }
     );

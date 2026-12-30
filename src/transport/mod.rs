@@ -228,7 +228,7 @@ impl DatagramSocket {
             Ok(socket) => socket,
             Err(err) if should_fallback_to_ipv4(&err) => {
                 tracing::warn!(
-                    target: "cncnet_tunnel::transport",
+                    target: "cncnet_server::transport",
                     error = %err,
                     "IPv6 is unavailable; falling back to IPv4-only UDP bind"
                 );
@@ -241,7 +241,7 @@ impl DatagramSocket {
         if let Err(err) = socket.set_only_v6(false) {
             if should_fallback_to_ipv4(&err) {
                 tracing::warn!(
-                    target: "cncnet_tunnel::transport",
+                    target: "cncnet_server::transport",
                     error = %err,
                     "IPv6 dual-stack is unavailable; falling back to IPv4-only UDP bind"
                 );
@@ -253,7 +253,7 @@ impl DatagramSocket {
             Ok(socket) => Ok(socket),
             Err(err) if should_fallback_to_ipv4(&err) => {
                 tracing::warn!(
-                    target: "cncnet_tunnel::transport",
+                    target: "cncnet_server::transport",
                     error = %err,
                     "IPv6 dual-stack bind failed; falling back to IPv4-only UDP bind"
                 );
@@ -270,7 +270,7 @@ impl DatagramSocket {
     ) -> io::Result<Self> {
         Self::bind_ipv4_only(port, recv_buffer, send_buffer).map_err(|v4_err| {
             tracing::warn!(
-                target: "cncnet_tunnel::transport",
+                target: "cncnet_server::transport",
                 error = %v4_err,
                 "IPv4-only UDP bind failed after IPv6 fallback"
             );

@@ -84,7 +84,7 @@ impl Backend {
                 Ok(_) => {}
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
                 Err(err) => {
-                    tracing::debug!(target: "cncnet_tunnel::transport", error = %err, "send failed");
+                    tracing::debug!(target: "cncnet_server::transport", error = %err, "send failed");
                     continue;
                 }
             }

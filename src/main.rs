@@ -3,8 +3,8 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     #[cfg(windows)]
     {
-        use cncnet_tunnel::host::windows_service_host::DispatchOutcome;
-        match cncnet_tunnel::host::windows_service_host::dispatch_if_service() {
+        use cncnet_server::host::windows_service_host::DispatchOutcome;
+        match cncnet_server::host::windows_service_host::dispatch_if_service() {
             DispatchOutcome::ServiceRan => return ExitCode::SUCCESS,
             DispatchOutcome::NotAService => {}
             DispatchOutcome::Error(err) => {
@@ -14,7 +14,7 @@ fn main() -> ExitCode {
         }
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match cncnet_tunnel::server::run_from_args(&args, None) {
+    match cncnet_server::server::run_from_args(&args, None) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("{message}");
