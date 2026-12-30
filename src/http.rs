@@ -817,27 +817,27 @@ mod tests {
         // Another IP has its own request window and held-slot count.
         assert_eq!(context.handle("GET", "/request?clients=2", b).status, 200);
 
-        // A already holds 4 slots; it may hold up to ip_limit * 8 = 16.
-        fresh_limiter(&mut context);
-        assert_eq!(context.handle("GET", "/request?clients=8", a).status, 200);
-        // A new request window does not bypass the held-slot cap.
-        fresh_limiter(&mut context);
-        assert_eq!(context.handle("GET", "/request?clients=8", a).status, 429);
+        // A already holds 4 slots; its requester capacity is one full game
+        // (8 slots) when ip_limit is below that, not ip_limit * 8.
         fresh_limiter(&mut context);
         assert_eq!(context.handle("GET", "/request?clients=2", a).status, 200);
         fresh_limiter(&mut context);
-        assert_eq!(context.handle("GET", "/request?clients=4", a).status, 429);
+        assert_eq!(context.handle("GET", "/request?clients=2", a).status, 200);
+        // A new request window does not bypass the held-slot cap.
+        fresh_limiter(&mut context);
+        assert_eq!(context.handle("GET", "/request?clients=2", a).status, 429);
+        fresh_limiter(&mut context);
+        assert_eq!(context.handle("GET", "/request?clients=8", a).status, 429);
 
         // B still has its own held-slot budget.
+        // B holds 2 slots; it can add 4 and then 2 more to reach 8.
         fresh_limiter(&mut context);
-        assert_eq!(context.handle("GET", "/request?clients=8", b).status, 200);
-        fresh_limiter(&mut context);
-        assert_eq!(context.handle("GET", "/request?clients=2", b).status, 200);
-        fresh_limiter(&mut context);
-        assert_eq!(context.handle("GET", "/request?clients=2", b).status, 200);
+        assert_eq!(context.handle("GET", "/request?clients=4", b).status, 200);
         fresh_limiter(&mut context);
         assert_eq!(context.handle("GET", "/request?clients=2", b).status, 200);
         fresh_limiter(&mut context);
         assert_eq!(context.handle("GET", "/request?clients=2", b).status, 429);
+        fresh_limiter(&mut context);
+        assert_eq!(context.handle("GET", "/request?clients=8", b).status, 429);
     }
 }

@@ -592,16 +592,16 @@ mod data_plane_tests {
         );
         assert_eq!(plane.engine().occupied(), 7);
         assert!(matches!(
-            plane.engine_mut().reserve(3, "127.0.0.1".parse().unwrap()),
+            plane.engine_mut().reserve(3, "127.0.0.2".parse().unwrap()),
             Reservation::InsufficientCapacity
         ));
         assert_eq!(plane.engine().occupied(), 7);
         assert!(
-            matches!(plane.engine_mut().reserve(2, "127.0.0.1".parse().unwrap()), Reservation::Granted(ref ids) if ids.len() == 2)
+            matches!(plane.engine_mut().reserve(2, "127.0.0.2".parse().unwrap()), Reservation::Granted(ref ids) if ids.len() == 2)
         );
         assert_eq!(plane.engine().occupied(), 9);
         assert!(matches!(
-            plane.engine_mut().reserve(2, "127.0.0.1".parse().unwrap()),
+            plane.engine_mut().reserve(2, "127.0.0.3".parse().unwrap()),
             Reservation::InsufficientCapacity
         ));
         assert_eq!(plane.engine().occupied(), 9);
