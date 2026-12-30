@@ -12,7 +12,7 @@ use crate::protocol::v3::{
     COMMAND_DIGEST_LEN, COMMAND_RECEIVER_ID, Command, CommandFrame, Header, is_negotiation_packet,
     is_self_send,
 };
-use crate::protocol::{Endpoint, normalize_ip};
+use crate::protocol::{Endpoint, accounting_key};
 
 use super::ping::PingState;
 use super::{Action, Engine, MaintenanceFlag};
@@ -118,8 +118,8 @@ impl V3Engine {
     }
 
     fn admit(&mut self, endpoint: Endpoint, old: Option<Endpoint>) -> bool {
-        let new_ip = normalize_ip(endpoint.ip);
-        let old_ip = old.map(|old_endpoint| normalize_ip(old_endpoint.ip));
+        let new_ip = accounting_key(endpoint.ip);
+        let old_ip = old.map(|old_endpoint| accounting_key(old_endpoint.ip));
         if old_ip == Some(new_ip) {
             return true;
         }
@@ -251,7 +251,7 @@ impl Engine for V3Engine {
         self.sessions.retain(|_, session| {
             let expired = now_secs.saturating_sub(session.last_seen_secs) >= timeout;
             if expired {
-                expired_ips.push(normalize_ip(session.endpoint.ip));
+                expired_ips.push(accounting_key(session.endpoint.ip));
             }
             !expired
         });

@@ -4,73 +4,77 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 
 use crate::config::{PING_REQUEST_LEN, PING_RESPONSE_LEN, Settings};
-use crate::protocol::normalize_ip;
+use crate::protocol::accounting_key;
 
 pub const PING_WINDOW_SECS: u64 = 60;
+const REPLY_COST_UNITS: u64 = PING_WINDOW_SECS;
 
-pub struct PingState {
-    /// Requests answered per IP in the current fixed window.
-    per_ip: HashMap<IpAddr, u32>,
+/// Per-prefix window quota plus one continuously refilled global reply budget.
+pub(crate) struct ReplyBudget {
+    per_key: HashMap<IpAddr, u32>,
     window_start_secs: Option<u64>,
-    max_per_ip: u32,
+    max_per_key: u32,
     max_global: u64,
+    max_tracked_keys: usize,
     budget_units: Option<u64>,
     last_refill_secs: u64,
 }
 
-impl PingState {
-    pub fn new(settings: &Settings) -> Self {
+impl ReplyBudget {
+    pub fn new(max_per_key: u32, max_global: u64) -> Self {
+        let max_tracked_keys = usize::try_from(max_global.saturating_mul(2))
+            .unwrap_or(usize::MAX)
+            .max(1);
         Self {
-            per_ip: HashMap::with_capacity(64),
+            per_key: HashMap::with_capacity(64),
             window_start_secs: None,
-            max_per_ip: settings.max_pings_per_ip as u32,
-            max_global: settings.max_pings_global as u64,
+            max_per_key,
+            max_global,
+            max_tracked_keys,
             budget_units: None,
             last_refill_secs: 0,
         }
     }
 
     #[inline]
-    pub fn matches(buf: &[u8], sender_id: u32, receiver_id: u32) -> bool {
-        sender_id == 0 && receiver_id == 0 && buf.len() == PING_REQUEST_LEN
-    }
-
-    /// Returns the reply length when `ip` is within the per-IP window and
-    /// the global reply budget.
-    #[inline]
-    pub fn try_accept(&mut self, ip: IpAddr, now_secs: u64) -> Option<usize> {
-        if self.max_per_ip == 0 || self.max_global == 0 {
-            return None;
+    pub fn try_acquire(&mut self, ip: IpAddr, now_secs: u64) -> bool {
+        if self.max_per_key == 0 || self.max_global == 0 {
+            return false;
         }
 
         self.rotate(now_secs);
         self.refill_budget(now_secs);
 
-        let ip = normalize_ip(ip);
-        let answered = self.per_ip.get(&ip).copied().unwrap_or(0);
-        if answered >= self.max_per_ip {
-            return None;
+        let key = accounting_key(ip);
+        let answered = self.per_key.get(&key).copied().unwrap_or(0);
+        if answered >= self.max_per_key {
+            return false;
+        }
+        if answered == 0 && self.per_key.len() >= self.max_tracked_keys {
+            return false;
         }
 
-        let budget = self.budget_units?;
-        if budget < PING_WINDOW_SECS {
-            return None;
+        let Some(budget) = self.budget_units else {
+            return false;
+        };
+        if budget < REPLY_COST_UNITS {
+            return false;
         }
 
-        self.budget_units = Some(budget - PING_WINDOW_SECS);
-        self.per_ip.insert(ip, answered + 1);
-        Some(PING_RESPONSE_LEN)
+        self.budget_units = Some(budget - REPLY_COST_UNITS);
+        self.per_key.insert(key, answered + 1);
+        true
     }
 
-    /// Starts a new per-IP window when the current one has elapsed. The
-    /// global reply budget keeps its own refill timeline.
+    /// Starts a new per-prefix window when the current one elapsed. The global
+    /// reply budget keeps its own refill timeline.
     pub fn rotate(&mut self, now_secs: u64) {
         let Some(window_start_secs) = self.window_start_secs else {
             self.window_start_secs = Some(now_secs);
             return;
         };
         if now_secs.saturating_sub(window_start_secs) >= PING_WINDOW_SECS {
-            self.per_ip.clear();
+            self.per_key.clear();
             self.window_start_secs = Some(now_secs);
         }
     }
@@ -92,13 +96,56 @@ impl PingState {
     }
 
     #[cfg(test)]
+    pub fn count_for(&self, ip: IpAddr) -> u32 {
+        self.per_key.get(&accounting_key(ip)).copied().unwrap_or(0)
+    }
+
+    #[cfg(test)]
     pub fn global_count(&self) -> u32 {
-        self.per_ip.values().sum()
+        self.per_key.values().sum()
+    }
+
+    #[cfg(test)]
+    pub fn key_count(&self) -> usize {
+        self.per_key.len()
+    }
+}
+
+pub struct PingState {
+    budget: ReplyBudget,
+}
+
+impl PingState {
+    pub fn new(settings: &Settings) -> Self {
+        Self {
+            budget: ReplyBudget::new(settings.max_pings_per_ip as u32, settings.max_pings_global as u64),
+        }
+    }
+
+    #[inline]
+    pub fn matches(buf: &[u8], sender_id: u32, receiver_id: u32) -> bool {
+        sender_id == 0 && receiver_id == 0 && buf.len() == PING_REQUEST_LEN
+    }
+
+    /// Returns the reply length when `ip` is within the per-prefix window and
+    /// the global reply budget.
+    #[inline]
+    pub fn try_accept(&mut self, ip: IpAddr, now_secs: u64) -> Option<usize> {
+        self.budget.try_acquire(ip, now_secs).then_some(PING_RESPONSE_LEN)
+    }
+
+    pub fn rotate(&mut self, now_secs: u64) {
+        self.budget.rotate(now_secs);
+    }
+
+    #[cfg(test)]
+    pub fn global_count(&self) -> u32 {
+        self.budget.global_count()
     }
 
     #[cfg(test)]
     pub fn ip_count(&self) -> usize {
-        self.per_ip.len()
+        self.budget.key_count()
     }
 }
 
@@ -143,6 +190,20 @@ mod tests {
         assert_eq!(state.try_accept(v4, 0), Some(12));
         assert_eq!(state.try_accept(mapped, 1), None);
         assert_eq!(state.ip_count(), 1);
+    }
+
+    #[test]
+    fn ipv6_same_64_shares_quota_but_other_prefix_is_independent() {
+        let first: IpAddr = "2001:db8:1:2::1".parse().unwrap();
+        let second: IpAddr = "2001:db8:1:2::2".parse().unwrap();
+        let other_prefix: IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        let mut state = PingState::new(&settings(10, 2));
+        assert_eq!(state.try_accept(first, 0), Some(12));
+        assert_eq!(state.try_accept(second, 0), Some(12));
+        assert_eq!(state.try_accept(first, 0), None);
+        assert_eq!(state.try_accept(second, 0), None);
+        assert_eq!(state.try_accept(other_prefix, 0), Some(12));
+        assert_eq!(state.ip_count(), 2);
     }
 
     #[test]
@@ -209,5 +270,28 @@ mod tests {
         assert_eq!(state.try_accept(ip, 1), None);
         assert_eq!(state.try_accept(ip, 2), None);
         assert_eq!(state.ip_count(), 0);
+    }
+
+    #[test]
+    fn reply_budget_tracks_bounded_keys() {
+        let mut budget = ReplyBudget::new(20, 2);
+        assert_eq!(budget.max_tracked_keys, 4);
+        let addresses: Vec<IpAddr> = (0..5u8)
+            .map(|index| IpAddr::from([198, 51, 100, index + 1]))
+            .collect();
+        assert!(budget.try_acquire(addresses[0], 0));
+        for address in &addresses[1..4] {
+            budget.per_key.insert(accounting_key(*address), 1);
+        }
+        assert_eq!(budget.key_count(), budget.max_tracked_keys);
+
+        budget.budget_units = Some(120);
+        assert!(!budget.try_acquire(addresses[4], 0));
+        assert_eq!(budget.budget_units, Some(120));
+        assert_eq!(budget.key_count(), 4);
+
+        assert!(budget.try_acquire(addresses[0], 0));
+        assert_eq!(budget.count_for(addresses[0]), 2);
+        assert_eq!(budget.key_count(), 4);
     }
 }

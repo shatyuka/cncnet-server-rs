@@ -9,12 +9,12 @@
 //! protocol-level limitation of V2.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::IpAddr;
 
 use crate::clock::Clock;
 use crate::config::Settings;
 use crate::protocol::v2::{CLIENT_ID_BOUND, Header, MAX_LOBBY_CLIENTS, MAX_V2_CLIENTS, MIN_LOBBY_CLIENTS};
-use crate::protocol::{Endpoint, normalize_ip};
+use crate::protocol::{Endpoint, accounting_key};
 
 use super::ping::PingState;
 use super::{Action, Engine, MaintenanceFlag};
@@ -31,30 +31,6 @@ const MAX_TRACKED_PROBE_SOURCES: usize = 4096;
 struct ScanProbe {
     last_id: u16,
     count: usize,
-}
-
-/// V2 capacity and scan-detection accounting key.
-///
-/// IPv4 addresses are independent; IPv6 addresses share their /64 prefix so a
-/// single host cannot multiply its share by rotating addresses inside a
-/// delegated prefix.
-fn accounting_key(ip: IpAddr) -> IpAddr {
-    match normalize_ip(ip) {
-        IpAddr::V6(v6) => {
-            let segments = v6.segments();
-            IpAddr::V6(Ipv6Addr::new(
-                segments[0],
-                segments[1],
-                segments[2],
-                segments[3],
-                0,
-                0,
-                0,
-                0,
-            ))
-        }
-        IpAddr::V4(v4) => IpAddr::V4(v4),
-    }
 }
 
 #[derive(Debug, Clone)]

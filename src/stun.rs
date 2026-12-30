@@ -7,14 +7,21 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crate::clock::Clock;
-use crate::engine::IpCounter;
+use crate::engine::ping::{PING_WINDOW_SECS, ReplyBudget};
 use crate::protocol::Endpoint;
 use crate::protocol::stun;
 use crate::transport::{Backend, DatagramIo, DatagramSocket, RecvBatch, SendBatch, StopFlag};
 
-pub const COUNTER_RESET_SECS: u64 = 60;
-pub const MAX_REQUESTS_PER_IP: u32 = 20;
-pub const MAX_ADDRESSES_GLOBAL: usize = 5000;
+pub const COUNTER_RESET_SECS: u64 = PING_WINDOW_SECS;
+/// STUN replies allowed per source prefix (IPv4 address or IPv6 /64) per window.
+pub const MAX_REQUESTS_PER_SOURCE: u32 = 20;
+/// Backwards-compatible alias for [`MAX_REQUESTS_PER_SOURCE`].
+pub const MAX_REQUESTS_PER_IP: u32 = MAX_REQUESTS_PER_SOURCE;
+/// STUN replies allowed across all sources per 60-second window, refilled continuously.
+pub const MAX_REPLIES_GLOBAL: u64 = 5000;
+/// Previous name kept for source compatibility; the value is now a reply budget.
+#[deprecated(note = "use MAX_REPLIES_GLOBAL; this value now counts replies per 60-second window")]
+pub const MAX_ADDRESSES_GLOBAL: usize = MAX_REPLIES_GLOBAL as usize;
 pub const BATCH: usize = 32;
 pub const MAX_DATAGRAM_SIZE: usize = 128;
 // Bound one receive turn so the outer loop can observe the stop flag.
@@ -22,42 +29,25 @@ pub(crate) const MAX_STUN_BATCHES_PER_STEP: usize = 8;
 
 pub struct StunResponder {
     clock: Clock,
-    requests: IpCounter,
-    window_start_secs: u64,
+    budget: ReplyBudget,
 }
 
 impl StunResponder {
     pub fn new(clock: Clock) -> Self {
         Self {
             clock,
-            requests: IpCounter::default(),
-            window_start_secs: clock.now_secs(),
-        }
-    }
-
-    fn rotate_window(&mut self, now_secs: u64) {
-        if now_secs.saturating_sub(self.window_start_secs) >= COUNTER_RESET_SECS {
-            self.requests.clear();
-            self.window_start_secs = now_secs;
+            budget: ReplyBudget::new(MAX_REQUESTS_PER_SOURCE, MAX_REPLIES_GLOBAL),
         }
     }
 
     #[inline]
     pub fn accept(&mut self, ip: IpAddr, now_secs: u64) -> bool {
-        self.rotate_window(now_secs);
-        if self.requests.len() >= MAX_ADDRESSES_GLOBAL && self.requests.get(ip) == 0 {
-            return false;
-        }
-        if self.requests.get(ip) >= MAX_REQUESTS_PER_IP {
-            return false;
-        }
-        self.requests.increment(ip);
-        true
+        self.budget.try_acquire(ip, now_secs)
     }
 
     #[cfg(test)]
     pub fn per_ip(&self, ip: IpAddr) -> u32 {
-        self.requests.get(ip)
+        self.budget.count_for(ip)
     }
 }
 
@@ -382,7 +372,7 @@ mod tests {
         let mut responder = StunResponder::new(clock);
         let ip: IpAddr = "8.8.8.8".parse().unwrap();
         let other: IpAddr = "8.8.4.4".parse().unwrap();
-        let now = responder.window_start_secs;
+        let now = clock.now_secs();
         for _ in 0..MAX_REQUESTS_PER_IP {
             assert!(responder.accept(ip, now));
         }
@@ -391,5 +381,39 @@ mod tests {
         assert!(responder.accept(ip, now + COUNTER_RESET_SECS));
         assert_eq!(responder.per_ip(ip), 1);
         assert_eq!(responder.per_ip(other), 0);
+    }
+
+    #[test]
+    fn ipv6_same_64_shares_stun_quota() {
+        let clock = Clock::new();
+        let mut responder = StunResponder::new(clock);
+        let now = clock.now_secs();
+        let first: IpAddr = "2001:db8:1:2::1".parse().unwrap();
+        let second: IpAddr = "2001:db8:1:2::2".parse().unwrap();
+        let other_prefix: IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        for _ in 0..10 {
+            assert!(responder.accept(first, now));
+            assert!(responder.accept(second, now));
+        }
+        assert!(!responder.accept(first, now));
+        assert!(!responder.accept(second, now));
+        assert_eq!(responder.per_ip(first), MAX_REQUESTS_PER_IP);
+        assert!(responder.accept(other_prefix, now));
+    }
+
+    #[test]
+    fn global_budget_refills_continuously_instead_of_hard_address_cap() {
+        let clock = Clock::new();
+        let mut responder = StunResponder::new(clock);
+        let now = clock.now_secs();
+        for index in 0..MAX_REPLIES_GLOBAL {
+            let ip = IpAddr::from(std::net::Ipv4Addr::from(index as u32 + 1));
+            assert!(responder.accept(ip, now));
+        }
+        let newcomer = IpAddr::from(std::net::Ipv4Addr::new(203, 0, 113, 250));
+        assert!(!responder.accept(newcomer, now));
+        // Half a window of continuous refill restores part of the budget for a new source.
+        assert!(responder.accept(newcomer, now + 30));
+        assert!(responder.budget.key_count() <= 2 * MAX_REPLIES_GLOBAL as usize);
     }
 }

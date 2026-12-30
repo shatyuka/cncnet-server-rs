@@ -146,20 +146,20 @@ fn decode_path(value: &str) -> String {
         .into_owned()
 }
 
-/// Per-IP fixed-window limiter for HTTP control requests.
+/// Per source-prefix fixed-window limiter for HTTP control requests.
 pub struct RequestLimiter {
     counts: IpCounter,
-    limit_per_ip: u32,
+    limit_per_source: u32,
     clock: crate::clock::Clock,
     window_start_secs: u64,
     window_secs: u64,
 }
 
 impl RequestLimiter {
-    pub fn new(limit_per_ip: u32, window_secs: u64) -> Self {
+    pub fn new(limit_per_source: u32, window_secs: u64) -> Self {
         Self {
             counts: IpCounter::default(),
-            limit_per_ip,
+            limit_per_source,
             clock: crate::clock::Clock::new(),
             window_start_secs: 0,
             window_secs: window_secs.max(1),
@@ -172,6 +172,7 @@ impl RequestLimiter {
     }
 
     pub fn allow_at(&mut self, ip: IpAddr, now_secs: u64) -> bool {
+        let ip = crate::protocol::accounting_key(ip);
         if now_secs.saturating_sub(self.window_start_secs) >= self.window_secs {
             self.counts.clear();
             self.window_start_secs = now_secs;
@@ -179,7 +180,7 @@ impl RequestLimiter {
         if self.counts.len() >= MAX_REQUESTS_GLOBAL {
             return false;
         }
-        if self.counts.get(ip) >= self.limit_per_ip {
+        if self.counts.get(ip) >= self.limit_per_source {
             return false;
         }
         self.counts.increment(ip);
@@ -917,6 +918,20 @@ mod tests {
         assert!(!limiter.allow_at(ip, base));
         assert!(limiter.allow_at(other, base));
         assert!(limiter.allow_at(ip, base + 60));
+    }
+
+    #[test]
+    fn limiter_shares_ipv6_64_and_separates_other_prefixes() {
+        let mut limiter = RequestLimiter::new(2, 60);
+        let base = limiter.window_start_secs;
+        let first: IpAddr = "2001:db8:1:2::1".parse().unwrap();
+        let second: IpAddr = "2001:db8:1:2::2".parse().unwrap();
+        let other_prefix: IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        assert!(limiter.allow_at(first, base));
+        assert!(limiter.allow_at(second, base));
+        assert!(!limiter.allow_at(first, base));
+        assert!(!limiter.allow_at(second, base));
+        assert!(limiter.allow_at(other_prefix, base));
     }
 
     #[test]

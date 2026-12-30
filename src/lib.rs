@@ -588,6 +588,40 @@ mod data_plane_tests {
     }
 
     #[test]
+    fn v3_and_v4_quotas_are_shared_across_ipv6_64_prefix() {
+        use crate::engine::{Action, Engine, MaintenanceFlag};
+        use crate::protocol::Endpoint;
+
+        let relay_settings = Settings {
+            max_clients: 10,
+            ip_limit: 1,
+            client_timeout: 60,
+            ..super::in_memory_backend::v3_settings()
+        };
+        let mut relay = crate::engine::v3::V3Engine::new(&relay_settings, MaintenanceFlag::new(), 0);
+        let matchmaking_settings = Settings {
+            matchmaking_max_clients: 10,
+            matchmaking_ip_limit: 1,
+            matchmaking_client_timeout: 25,
+            ..super::in_memory_backend::v3_settings()
+        };
+        let mut matchmaking =
+            crate::engine::v3::V3Engine::new_matchmaking(&matchmaking_settings, MaintenanceFlag::new(), 0);
+        let first = Endpoint::new("2001:db8:1:2::1".parse().unwrap(), 40000);
+        let second = Endpoint::new("2001:db8:1:2::2".parse().unwrap(), 40001);
+        let other_prefix = Endpoint::new("2001:db8:1:3::1".parse().unwrap(), 40002);
+
+        for engine in [&mut relay, &mut matchmaking] {
+            assert_eq!(engine.handle(&v3(1, 0, b""), first, 0), Action::None);
+            assert_eq!(engine.client_count(), 1);
+            assert_eq!(engine.handle(&v3(2, 0, b""), second, 0), Action::None);
+            assert_eq!(engine.client_count(), 1);
+            assert_eq!(engine.handle(&v3(3, 0, b""), other_prefix, 0), Action::None);
+            assert_eq!(engine.client_count(), 2);
+        }
+    }
+
+    #[test]
     fn v2_lobby_reservation_and_relay_end_to_end() {
         let io = FakeIo::new();
         let mut plane = v2_loop(io.clone());
