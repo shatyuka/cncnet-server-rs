@@ -7,7 +7,7 @@ CnCNet tunnel server in Rust.
 - V2: UDP/TCP 50000
 - V3: UDP 50001
 - V4 matchmaking: UDP 50002 (opt-in)
-- STUN: UDP 3478 and 8054
+- STUN: UDP 3478
 
 The ports above are defaults. If the corresponding feature is enabled, make sure to allow its ports through the firewall.
 
@@ -43,7 +43,7 @@ cncnet-tunnel --name "My Server"
     --maintenance-password <PASSWORD>        Maintenance password
     --master-server-url <URL>                Master announce endpoint
 -i, --ip-limit <N>                           Per-IP limit (default 8)
-    --peer-to-peer [BOOL]                    Enable STUN (UDP 3478 and 8054, default true)
+    --peer-to-peer [BOOL]                    Enable STUN (UDP 3478, default true)
     --log-level <LEVEL>                      Log level (default warning)
     --announce-ipv4, --ipv4 [BOOL]           Announce IPv4 (default true)
     --announce-ipv6, --ipv6 [BOOL]           Announce IPv6 (default false)

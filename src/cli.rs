@@ -197,7 +197,7 @@ struct Cli {
     )]
     ip_limit: u64,
 
-    /// Enable STUN NAT traversal server (UDP 8054 & 3478)
+    /// Enable STUN NAT traversal server (UDP 3478)
     #[arg(long, action = ArgAction::Set, num_args = 0..=1, default_value_t = true,
           default_missing_value = "true", value_parser = BoolishValueParser::new())]
     peer_to_peer: bool,
@@ -283,7 +283,7 @@ impl From<Cli> for Settings {
             max_pings_per_ip: cli.max_pings_per_ip,
             master_announce_interval: cli.master_announce_interval,
             client_timeout: cli.client_timeout,
-            stun_ports: crate::config::DEFAULT_STUN_PORTS,
+            stun_port: crate::config::DEFAULT_STUN_PORT,
         }
     }
 }
@@ -331,7 +331,7 @@ mod tests {
         assert!(settings.master_announce && settings.peer_to_peer);
         assert!(settings.announce_ipv4);
         assert!(!settings.announce_ipv6);
-        assert_eq!(settings.stun_ports, [3478, 8054]);
+        assert_eq!(settings.stun_port, 3478);
         assert_eq!(
             settings.master_server_url,
             "https://cncnet.org/api/v1/master-announce"

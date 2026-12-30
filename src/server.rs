@@ -656,12 +656,10 @@ fn run_services(
     }
 
     if settings.peer_to_peer {
-        for port in settings.stun_ports {
-            match stun::start(port, Clock::new()) {
-                Ok(server) => guard.stun.push(server),
-                Err(err) => {
-                    tracing::error!(target: "cncnet_tunnel::server", "PeerToPeer UDP server failed on port {port}: {err}")
-                }
+        match stun::start(settings.stun_port, Clock::new()) {
+            Ok(server) => guard.stun.push(server),
+            Err(err) => {
+                tracing::error!(target: "cncnet_tunnel::server", "PeerToPeer UDP server failed on port {}: {err}", settings.stun_port)
             }
         }
     }

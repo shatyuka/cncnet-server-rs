@@ -3,7 +3,7 @@
 pub const DEFAULT_TUNNEL_V2_PORT: u16 = 50000;
 pub const DEFAULT_TUNNEL_V3_PORT: u16 = 50001;
 pub const DEFAULT_TUNNEL_V4_PORT: u16 = 50002;
-pub const DEFAULT_STUN_PORTS: [u16; 2] = [3478, 8054];
+pub const DEFAULT_STUN_PORT: u16 = 3478;
 pub const DEFAULT_MAX_CLIENTS: usize = 200;
 pub const DEFAULT_IP_LIMIT: usize = 8;
 pub const DEFAULT_MAX_PACKET_SIZE: usize = 2048;
@@ -104,7 +104,7 @@ pub struct Settings {
     pub matchmaking_client_timeout: u64,
     pub matchmaking_ip_limit: usize,
     pub matchmaking_max_relay_bytes: usize,
-    pub stun_ports: [u16; 2],
+    pub stun_port: u16,
 }
 
 impl Default for Settings {
@@ -136,7 +136,7 @@ impl Default for Settings {
             matchmaking_client_timeout: DEFAULT_MATCHMAKING_CLIENT_TIMEOUT,
             matchmaking_ip_limit: DEFAULT_MATCHMAKING_IP_LIMIT,
             matchmaking_max_relay_bytes: DEFAULT_MATCHMAKING_MAX_RELAY_BYTES,
-            stun_ports: DEFAULT_STUN_PORTS,
+            stun_port: DEFAULT_STUN_PORT,
         }
     }
 }
