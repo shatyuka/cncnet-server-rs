@@ -12,7 +12,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::clock::Clock;
-use crate::config::Settings;
+use crate::config::{MATCHMAKING_CLEANUP_INTERVAL_SECS, Settings};
 use crate::engine::v2::{Reservation, V2Engine};
 use crate::engine::v3::V3Engine;
 use crate::engine::{Action, Engine, MaintenanceFlag};
@@ -328,7 +328,7 @@ impl HandlesControl for V3Engine {
                 let _ = reply.send(self.expire(now_secs));
             }
             Control::Count { reply } => {
-                let _ = reply.send(0);
+                let _ = reply.send(self.client_count());
             }
             Control::Reserve { reply, .. } => {
                 let _ = reply.send(Reservation::InvalidCount);
@@ -484,6 +484,37 @@ pub fn start_v3(settings: &Settings, shared: &Arc<Shared>) -> io::Result<Datapat
     Ok(datapath)
 }
 
+pub fn start_v4(settings: &Settings, shared: &Arc<Shared>) -> io::Result<Datapath> {
+    let clock = Clock::new();
+    let socket = DatagramSocket::bind(
+        settings.tunnel_v4_port,
+        default_recv_buffer(settings),
+        default_send_buffer(settings),
+    )?;
+    let port = socket.local_addr()?.port();
+    let dual_stack = socket.is_dual_stack();
+    let engine = V3Engine::new_matchmaking(settings, MaintenanceFlag::new(), clock.now_secs());
+    let datapath = spawn_datapath(
+        DatapathConfig {
+            name: "cncnet-v4",
+            clock,
+            max_packet_size: settings.max_packet_size,
+            stop: StopFlag::new(),
+            stats: shared.stats_v4.clone(),
+            expire_interval_secs: MATCHMAKING_CLEANUP_INTERVAL_SECS,
+        },
+        engine,
+        move |rx, tx| Backend::new(socket, rx, tx),
+        dual_stack,
+    )?;
+    tracing::info!(
+        target: "cncnet_tunnel::server",
+        "V4 matchmaking UDP server started on port {port} ({}).",
+        if dual_stack { "dual-stack" } else { "IPv4-only" }
+    );
+    Ok(datapath)
+}
+
 pub fn start_v2(settings: &Settings, shared: &Arc<Shared>) -> io::Result<Datapath> {
     let clock = Clock::new();
     let socket = DatagramSocket::bind(
@@ -536,6 +567,7 @@ pub struct Shared {
     pub maintenance_v2: MaintenanceFlag,
     pub stats_v3: Arc<TunnelStats>,
     pub stats_v2: Arc<TunnelStats>,
+    pub stats_v4: Arc<TunnelStats>,
 }
 
 impl Shared {
@@ -547,6 +579,7 @@ impl Shared {
             maintenance_v2: MaintenanceFlag::new(),
             stats_v3: Arc::new(TunnelStats::default()),
             stats_v2: Arc::new(TunnelStats::default()),
+            stats_v4: Arc::new(TunnelStats::default()),
         })
     }
 }
@@ -604,6 +637,16 @@ fn run_services(
     } else {
         None
     };
+    guard.v4 = if settings.tunnel_v4_enabled {
+        Some(start_v4(&settings, &shared).map_err(|e| {
+            format!(
+                "failed to start V4 matchmaking server on UDP {}: {e}",
+                settings.tunnel_v4_port
+            )
+        })?)
+    } else {
+        None
+    };
 
     if let Some(v2path) = guard.v2.as_ref() {
         let context =
@@ -638,17 +681,27 @@ fn run_services(
             dual_stack: path.dual_stack,
         });
     }
+    if let Some(path) = guard.v4.as_ref() {
+        announcements.push(heartbeat::Announcement {
+            version: heartbeat::Version::V4,
+            port: settings.tunnel_v4_port,
+            dual_stack: path.dual_stack,
+        });
+    }
     if settings.master_announce && !announcements.is_empty() {
         let v3counter = guard.v3.as_ref().map(Datapath::handle);
         let v2counter = guard.v2.as_ref().map(Datapath::handle);
+        let v4counter = guard.v4.as_ref().map(Datapath::handle);
         let mflag3 = shared.maintenance_v3.clone();
         let mflag2 = shared.maintenance_v2.clone();
         let sample = move || {
             let v3_clients = v3counter.as_ref().map(|p| p.expire_and_count()).unwrap_or(0);
             let v2_clients = v2counter.as_ref().map(|p| p.expire_and_count()).unwrap_or(0);
+            let v4_clients = v4counter.as_ref().map(|p| p.expire_and_count()).unwrap_or(0);
             Counters {
                 v3_clients,
                 v2_clients,
+                v4_clients,
                 v3_maintenance: mflag3.load(),
                 v2_maintenance: mflag2.load(),
             }
@@ -680,7 +733,7 @@ fn run_services(
         if shutdown.requested() {
             break;
         }
-        let failed = [guard.v3.as_ref(), guard.v2.as_ref()]
+        let failed = [guard.v3.as_ref(), guard.v2.as_ref(), guard.v4.as_ref()]
             .into_iter()
             .flatten()
             .any(|path| path.is_finished());
@@ -712,6 +765,7 @@ fn run_services(
 struct ServiceGuard {
     v3: Option<Datapath>,
     v2: Option<Datapath>,
+    v4: Option<Datapath>,
     http: Option<http::HttpServer>,
     stun: Vec<stun::StunServer>,
     heartbeat: Option<thread::JoinHandle<()>>,
@@ -719,7 +773,10 @@ struct ServiceGuard {
 
 impl ServiceGuard {
     fn stop_all(&mut self) -> bool {
-        for path in [self.v3.as_ref(), self.v2.as_ref()].into_iter().flatten() {
+        for path in [self.v3.as_ref(), self.v2.as_ref(), self.v4.as_ref()]
+            .into_iter()
+            .flatten()
+        {
             path.stop_now();
             path.wake();
         }
@@ -743,6 +800,11 @@ impl ServiceGuard {
         {
             thread_error = true;
         }
+        if let Some(path) = self.v4.take()
+            && path.join().is_err()
+        {
+            thread_error = true;
+        }
         thread_error
     }
 }
@@ -751,6 +813,7 @@ pub fn run(settings: Settings, external_shutdown: Option<Shutdown>) -> Result<()
     let mut guard = ServiceGuard {
         v3: None,
         v2: None,
+        v4: None,
         http: None,
         stun: Vec::new(),
         heartbeat: None,
@@ -825,7 +888,9 @@ impl DatapathHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, UdpSocket};
+    #[cfg(not(windows))]
+    use std::net::Ipv6Addr;
+    use std::net::{Ipv4Addr, TcpListener, UdpSocket};
 
     #[test]
     fn socket_addr_for_maps_ipv4_only_when_dual_stack() {
@@ -887,5 +952,70 @@ mod tests {
         assert!(result.is_err(), "HTTP bind failure must return an error");
         handle.join().expect("server thread");
         UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).expect("V2 UDP port released");
+    }
+
+    #[test]
+    fn v4_disabled_does_not_bind() {
+        let probe = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+        let port = probe.local_addr().unwrap().port();
+        let settings = Settings {
+            name: "relay-only".to_string(),
+            tunnel_v3_enabled: false,
+            tunnel_v2_enabled: false,
+            peer_to_peer: false,
+            master_announce: false,
+            tunnel_v4_enabled: false,
+            tunnel_v4_port: port,
+            announce_ipv4: false,
+            announce_ipv6: false,
+            ..Settings::default()
+        };
+        // If V4 were started despite being disabled it could not bind this occupied port.
+        let _guard_socket = probe;
+        let shutdown = Shutdown::new();
+        let stop = shutdown.clone();
+        let handle = thread::spawn(move || run(settings, Some(shutdown)));
+        thread::sleep(Duration::from_millis(100));
+        stop.request();
+        let result = handle.join().expect("server thread");
+        assert!(result.is_ok(), "unexpected run error: {result:?}");
+    }
+
+    #[test]
+    fn v4_start_failure_returns_error_and_releases_started_tunnels() {
+        let occupied = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).expect("occupy udp port");
+        let port = occupied.local_addr().unwrap().port();
+        #[cfg(not(windows))]
+        let _occupied_v6 = UdpSocket::bind((Ipv6Addr::UNSPECIFIED, port)).ok();
+        let probe = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+        let free_v3 = probe.local_addr().unwrap().port();
+        drop(probe);
+        let settings = Settings {
+            name: "v4-failure".to_string(),
+            tunnel_v3_port: free_v3,
+            tunnel_v2_port: 0,
+            tunnel_v4_enabled: true,
+            tunnel_v4_port: port,
+            master_announce: false,
+            peer_to_peer: false,
+            announce_ipv4: false,
+            announce_ipv6: false,
+            ..Settings::default()
+        };
+        let (tx, rx) = mpsc::sync_channel(1);
+        let handle = thread::spawn(move || {
+            let _ = tx.send(run(settings, Some(Shutdown::new())));
+        });
+        let result = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("startup failure must not hang");
+        assert!(
+            result
+                .unwrap_err()
+                .contains("failed to start V4 matchmaking server")
+        );
+        handle.join().expect("server thread");
+        UdpSocket::bind((Ipv4Addr::UNSPECIFIED, free_v3))
+            .expect("V3 UDP port released after V4 bind failure");
     }
 }

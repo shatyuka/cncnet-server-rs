@@ -2,10 +2,16 @@
 
 pub const DEFAULT_TUNNEL_V3_PORT: u16 = 50001;
 pub const DEFAULT_TUNNEL_V2_PORT: u16 = 50000;
+pub const DEFAULT_TUNNEL_V4_PORT: u16 = 50002;
 pub const DEFAULT_STUN_PORTS: [u16; 2] = [3478, 8054];
 pub const DEFAULT_MAX_CLIENTS: usize = 200;
 pub const DEFAULT_IP_LIMIT: usize = 8;
 pub const DEFAULT_MAX_PACKET_SIZE: usize = 2048;
+pub const DEFAULT_MATCHMAKING_MAX_CLIENTS: usize = 2000;
+pub const DEFAULT_MATCHMAKING_CLIENT_TIMEOUT: u64 = 25;
+pub const DEFAULT_MATCHMAKING_IP_LIMIT: usize = 32;
+pub const DEFAULT_MATCHMAKING_MAX_RELAY_BYTES: usize = 1200;
+pub const MATCHMAKING_CLEANUP_INTERVAL_SECS: u64 = 5;
 pub const DEFAULT_MAX_PINGS_GLOBAL: u16 = 1024;
 pub const DEFAULT_MAX_PINGS_PER_IP: u16 = 20;
 pub const DEFAULT_MASTER_ANNOUNCE_INTERVAL: u16 = 60;
@@ -75,6 +81,8 @@ pub struct Settings {
     pub name: String,
     pub tunnel_v3_port: u16,
     pub tunnel_v2_port: u16,
+    pub tunnel_v4_enabled: bool,
+    pub tunnel_v4_port: u16,
     pub max_clients: usize,
     pub master_announce: bool,
     pub master_password: String,
@@ -92,6 +100,10 @@ pub struct Settings {
     pub max_pings_per_ip: u16,
     pub master_announce_interval: u16,
     pub client_timeout: u64,
+    pub matchmaking_max_clients: usize,
+    pub matchmaking_client_timeout: u64,
+    pub matchmaking_ip_limit: usize,
+    pub matchmaking_max_relay_bytes: usize,
     pub stun_ports: [u16; 2],
 }
 
@@ -101,6 +113,8 @@ impl Default for Settings {
             name: String::new(),
             tunnel_v3_port: DEFAULT_TUNNEL_V3_PORT,
             tunnel_v2_port: DEFAULT_TUNNEL_V2_PORT,
+            tunnel_v4_enabled: false,
+            tunnel_v4_port: DEFAULT_TUNNEL_V4_PORT,
             max_clients: DEFAULT_MAX_CLIENTS,
             master_announce: true,
             master_password: String::new(),
@@ -118,6 +132,10 @@ impl Default for Settings {
             max_pings_per_ip: DEFAULT_MAX_PINGS_PER_IP,
             master_announce_interval: DEFAULT_MASTER_ANNOUNCE_INTERVAL,
             client_timeout: DEFAULT_CLIENT_TIMEOUT,
+            matchmaking_max_clients: DEFAULT_MATCHMAKING_MAX_CLIENTS,
+            matchmaking_client_timeout: DEFAULT_MATCHMAKING_CLIENT_TIMEOUT,
+            matchmaking_ip_limit: DEFAULT_MATCHMAKING_IP_LIMIT,
+            matchmaking_max_relay_bytes: DEFAULT_MATCHMAKING_MAX_RELAY_BYTES,
             stun_ports: DEFAULT_STUN_PORTS,
         }
     }
@@ -134,6 +152,7 @@ impl Settings {
         for (label, port) in [
             ("--tunnel-v3-port", self.tunnel_v3_port),
             ("--tunnel-v2-port", self.tunnel_v2_port),
+            ("--tunnel-v4-port", self.tunnel_v4_port),
         ] {
             if !(1024..=65534).contains(&port) {
                 return Err(format!("{label} minimum is 1024 and maximum is 65534"));
@@ -151,7 +170,23 @@ impl Settings {
         if self.client_timeout < 30 {
             return Err("ClientTimeout minimum is 30".to_string());
         }
-        if !self.tunnel_v3_enabled && !self.tunnel_v2_enabled && !self.peer_to_peer {
+        if self.matchmaking_max_clients < 2 {
+            return Err("MatchmakingMaxClients minimum is 2".to_string());
+        }
+        if self.matchmaking_client_timeout < 10 {
+            return Err("MatchmakingClientTimeout minimum is 10".to_string());
+        }
+        if self.matchmaking_ip_limit < 1 {
+            return Err("MatchmakingIpLimit minimum is 1".to_string());
+        }
+        if !(64..=2048).contains(&self.matchmaking_max_relay_bytes) {
+            return Err("MatchmakingMaxRelayBytes minimum is 64 and maximum is 2048".to_string());
+        }
+        if self.tunnel_v4_enabled && self.matchmaking_max_relay_bytes > self.max_packet_size {
+            return Err("MatchmakingMaxRelayBytes cannot exceed MaxPacketSize".to_string());
+        }
+        if !self.tunnel_v3_enabled && !self.tunnel_v2_enabled && !self.tunnel_v4_enabled && !self.peer_to_peer
+        {
             return Err("No tunnel or peer to peer enabled.".to_string());
         }
         Ok(())

@@ -147,6 +147,18 @@ mod in_memory_backend {
         plane
     }
 
+    pub fn v4_loop(io: FakeIo) -> DataPlaneLoop<V3Engine, FakeIo> {
+        let settings = v3_settings();
+        v4_loop_with_settings(io, settings)
+    }
+
+    pub fn v4_loop_with_settings(io: FakeIo, settings: Settings) -> DataPlaneLoop<V3Engine, FakeIo> {
+        let clock = Clock::new();
+        let maintenance = MaintenanceFlag::new();
+        let engine = V3Engine::new_matchmaking(&settings, maintenance.clone(), clock.now_secs());
+        DataPlaneLoop::new(engine, clock, settings.max_packet_size, move |_, _| Ok(io)).expect("loop")
+    }
+
     pub fn v3_loop_with_settings(
         io: FakeIo,
         settings: Settings,
@@ -182,7 +194,9 @@ mod in_memory_backend {
 
 #[cfg(test)]
 mod data_plane_tests {
-    use super::in_memory_backend::{FakeIo, feed, v2_loop, v3_loop, v3_loop_with_settings, v3_settings};
+    use super::in_memory_backend::{
+        FakeIo, feed, v2_loop, v3_loop, v3_loop_with_settings, v3_settings, v4_loop, v4_loop_with_settings,
+    };
     use crate::config::Settings;
     use crate::engine::Engine;
     use crate::engine::v2::Reservation;
@@ -225,6 +239,16 @@ mod data_plane_tests {
         packet.extend_from_slice(&u32::MAX.to_le_bytes());
         packet.push(0);
         packet.extend_from_slice(digest);
+        packet
+    }
+
+    fn negotiation(sender: u32, receiver: u32, packet_type: u8, payload: &[u8]) -> Vec<u8> {
+        let mut packet = Vec::with_capacity(15 + payload.len());
+        packet.extend_from_slice(&sender.to_le_bytes());
+        packet.extend_from_slice(&receiver.to_le_bytes());
+        packet.extend_from_slice(b"CNCNET");
+        packet.push(packet_type);
+        packet.extend_from_slice(payload);
         packet
     }
 
@@ -790,5 +814,216 @@ mod data_plane_tests {
         tx.consume(1);
         assert_eq!(tx.reply_count(), 0);
         assert!(tx.is_empty());
+    }
+
+    #[test]
+    fn v4_matchmaking_relays_negotiation_and_registration_only() {
+        let io = FakeIo::new();
+        let mut plane = v4_loop(io.clone());
+        let reg_a = v3(1, 0, &[]);
+        let reg_b = v3(2, 0, &[]);
+        assert_eq!(feed(&mut plane, &io, A, &reg_a).forwarded, 0);
+        assert_eq!(feed(&mut plane, &io, B, &reg_b).forwarded, 0);
+        assert_eq!(plane.engine().client_count(), 2);
+
+        let list = negotiation(1, 2, 0x0f, b"table-payload");
+        let set = negotiation(2, 1, 0x10, b"ranked");
+        assert_eq!(feed(&mut plane, &io, A, &list).forwarded, 1);
+        assert_eq!(io.take_outbound(), vec![(mapped(B), list)]);
+        assert_eq!(feed(&mut plane, &io, B, &set).forwarded, 1);
+        assert_eq!(io.take_outbound(), vec![(mapped(A), set)]);
+        // The minimum valid negotiation packet is header + magic + one type byte.
+        let minimum = negotiation(1, 2, 0x0f, b"");
+        assert_eq!(minimum.len(), 15);
+        assert_eq!(feed(&mut plane, &io, A, &minimum).forwarded, 1);
+        assert_eq!(io.take_outbound(), vec![(mapped(B), minimum)]);
+    }
+
+    #[test]
+    fn v4_matchmaking_drops_game_data_and_unnegotiated_packets() {
+        let io = FakeIo::new();
+        let mut plane = v4_loop(io.clone());
+        feed(&mut plane, &io, A, &v3(1, 0, &[]));
+        feed(&mut plane, &io, B, &v3(2, 0, &[]));
+        for packet in [
+            v3(1, 2, b"raw-game-data"),
+            v3(1, 2, b""),
+            v3(1, 2, b"CNCNET"),
+            v3(1, 2, b"XCNCNET\x0fpayload"),
+            v3(1, 2, b"CNCNet\x0fpayload"),
+            v3(1, 2, b" CNCNET\x0fpayload"),
+        ] {
+            assert_eq!(feed(&mut plane, &io, A, &packet).forwarded, 0);
+        }
+        let to_command = negotiation(1, u32::MAX, 0x0f, b"payload");
+        assert_eq!(feed(&mut plane, &io, A, &to_command).forwarded, 0);
+        let unknown_to_command = negotiation(99, u32::MAX, 0x0f, b"payload");
+        assert_eq!(
+            feed(&mut plane, &io, "192.0.2.99:50000", &unknown_to_command).forwarded,
+            0
+        );
+        assert_eq!(plane.engine().client_count(), 2);
+        assert!(io.outbound().is_empty());
+        let oversized = negotiation(1, 2, 0x0f, &vec![0x55; 1201]);
+        assert_eq!(feed(&mut plane, &io, A, &oversized).forwarded, 0);
+        assert!(io.outbound().is_empty());
+        let exact = negotiation(1, 2, 0x10, &vec![0x55; 1200 - 15]);
+        assert_eq!(feed(&mut plane, &io, A, &exact).forwarded, 1);
+        assert_eq!(io.take_outbound(), vec![(mapped(B), exact)]);
+    }
+
+    #[test]
+    fn v4_matchmaking_drops_commands_and_oversized_registrations() {
+        let io = FakeIo::new();
+        let mut plane = v4_loop(io.clone());
+        let mut short_registration = v3(1, 0, &[]);
+        short_registration.pop();
+        assert_eq!(feed(&mut plane, &io, A, &short_registration).received, 1);
+        assert_eq!(plane.engine().client_count(), 0);
+        let oversized_registration = v3(1, 0, &[0u8; 1]);
+        assert_eq!(feed(&mut plane, &io, A, &oversized_registration).forwarded, 0);
+        assert_eq!(plane.engine().client_count(), 0);
+        let command = maintenance_command(&[0u8; 20]);
+        assert_eq!(feed(&mut plane, &io, A, &command).forwarded, 0);
+        assert!(io.outbound().is_empty());
+    }
+
+    #[test]
+    fn v4_matchmaking_ping_works_and_stray_negotiation_registers_sender() {
+        let io = FakeIo::new();
+        let mut plane = v4_loop(io.clone());
+        let ping = [0u8; 50];
+        let stats = feed(&mut plane, &io, A, &ping);
+        assert_eq!(stats.replied, 1);
+        assert_eq!(io.take_outbound(), vec![(mapped(A), ping[..12].to_vec())]);
+        feed(&mut plane, &io, B, &v3(2, 0, &[]));
+        let stray = negotiation(1, 2, 0x0f, b"stray");
+        let stats = feed(&mut plane, &io, "198.51.100.99:50000", &stray);
+        assert_eq!(stats.forwarded, 1);
+        assert_eq!(io.take_outbound(), vec![(mapped(B), stray)]);
+    }
+
+    #[test]
+    fn v4_matchmaking_uses_matchmaking_limits() {
+        let settings = Settings {
+            max_clients: 1,
+            ip_limit: 1,
+            client_timeout: 60,
+            matchmaking_max_clients: 10,
+            matchmaking_ip_limit: 1,
+            matchmaking_client_timeout: 25,
+            ..super::in_memory_backend::v3_settings()
+        };
+        let io = FakeIo::new();
+        let mut plane = v4_loop_with_settings(io.clone(), settings);
+        feed(&mut plane, &io, A, &v3(1, 0, &[]));
+        feed(&mut plane, &io, B, &v3(2, 0, &[]));
+        assert_eq!(plane.engine().client_count(), 2);
+        // The relay limit of 1 does not cap matchmaking; its own per-IP limit of 1 does.
+        // Different ports from the same IP still share the matchmaking IP quota.
+        let other_port = "198.51.100.10:40001";
+        feed(&mut plane, &io, other_port, &v3(4, 0, &[]));
+        assert_eq!(plane.engine().client_count(), 2);
+        // Matchmaking timeout is 25s, not the relay timeout of 60s.
+        assert_eq!(plane.engine_mut().expire(24), 2);
+        assert_eq!(plane.engine_mut().expire(25), 0);
+        // Expiry released the per-IP slot for a fresh ID from the same address.
+        feed(&mut plane, &io, other_port, &v3(4, 0, &[]));
+        assert_eq!(plane.engine().client_count(), 1);
+    }
+
+    #[test]
+    fn v4_matchmaking_enforces_its_own_capacity_and_custom_relay_limit() {
+        let settings = Settings {
+            max_clients: 10,
+            ip_limit: 10,
+            client_timeout: 60,
+            matchmaking_max_clients: 3,
+            matchmaking_ip_limit: 10,
+            matchmaking_client_timeout: 25,
+            matchmaking_max_relay_bytes: 256,
+            ..super::in_memory_backend::v3_settings()
+        };
+        let io = FakeIo::new();
+        let mut plane = v4_loop_with_settings(io.clone(), settings);
+        feed(&mut plane, &io, A, &v3(1, 0, &[]));
+        feed(&mut plane, &io, B, &v3(2, 0, &[]));
+        feed(&mut plane, &io, "192.0.2.30:50002", &v3(3, 0, &[]));
+        assert_eq!(plane.engine().client_count(), 3);
+        // Matchmaking capacity is 3, not the relay limit of 10.
+        feed(&mut plane, &io, "192.0.2.4:50003", &v3(4, 0, &[]));
+        assert_eq!(plane.engine().client_count(), 3);
+        let oversized = negotiation(1, 2, 0x0f, &vec![0x55; 256 - 14]);
+        assert_eq!(oversized.len(), 257);
+        assert_eq!(feed(&mut plane, &io, A, &oversized).forwarded, 0);
+        assert!(io.outbound().is_empty());
+        let exact = negotiation(1, 2, 0x0f, &vec![0x55; 256 - 15]);
+        assert_eq!(exact.len(), 256);
+        assert_eq!(feed(&mut plane, &io, A, &exact).forwarded, 1);
+        assert_eq!(io.take_outbound(), vec![(mapped(B), exact)]);
+        assert_eq!(plane.engine_mut().expire(24), 3);
+        assert_eq!(plane.engine_mut().expire(25), 0);
+    }
+
+    #[test]
+    fn v4_matchmaking_ping_is_rate_limited_per_ip() {
+        let settings = Settings {
+            max_pings_per_ip: 2,
+            max_pings_global: 4,
+            ..super::in_memory_backend::v3_settings()
+        };
+        let io = FakeIo::new();
+        let mut plane = v4_loop_with_settings(io.clone(), settings);
+        let ping = [0u8; 50];
+        assert_eq!(feed(&mut plane, &io, "198.51.100.10:41000", &ping).replied, 1);
+        assert_eq!(feed(&mut plane, &io, "198.51.100.10:41001", &ping).replied, 1);
+        assert_eq!(feed(&mut plane, &io, "198.51.100.10:41002", &ping).replied, 0);
+        assert_eq!(feed(&mut plane, &io, "203.0.113.20:41000", &ping).replied, 1);
+        assert_eq!(plane.engine().client_count(), 0);
+    }
+
+    #[test]
+    fn v4_never_executes_maintenance_commands() {
+        use crate::engine::Action;
+        use crate::protocol::Endpoint;
+        use sha1::{Digest, Sha1};
+        let settings = Settings {
+            maintenance_password: "secretpw".to_string(),
+            ..super::in_memory_backend::v3_settings()
+        };
+        let maintenance = crate::engine::MaintenanceFlag::new();
+        let mut engine = crate::engine::v3::V3Engine::new_matchmaking(&settings, maintenance.clone(), 0);
+        let digest: [u8; 20] = Sha1::digest(b"secretpw").into();
+        let a = Endpoint::new("198.51.100.10".parse().unwrap(), 40000);
+        assert!(matches!(
+            engine.handle(&maintenance_command(&digest), a, 60),
+            Action::None
+        ));
+        assert!(!maintenance.load());
+        assert_eq!(engine.client_count(), 0);
+    }
+
+    #[test]
+    fn oversized_received_packets_do_not_reach_matchmaking_engine() {
+        // Even if validation is bypassed, the data plane rejects packets over
+        // its receive limit before they reach any engine.
+        let settings = Settings {
+            max_packet_size: 512,
+            matchmaking_max_relay_bytes: 700,
+            ..super::in_memory_backend::v3_settings()
+        };
+        let io = FakeIo::new();
+        let mut plane = v4_loop_with_settings(io.clone(), settings);
+        feed(&mut plane, &io, A, &v3(1, 0, &[]));
+        feed(&mut plane, &io, B, &v3(2, 0, &[]));
+        let oversized = negotiation(1, 2, 0x0f, &vec![0x55; 600 - 15]);
+        assert_eq!(oversized.len(), 600);
+        let stats = feed(&mut plane, &io, A, &oversized);
+        assert_eq!(stats.received, 1);
+        assert_eq!(stats.forwarded, 0);
+        assert!(io.outbound().is_empty());
+        let exact = negotiation(1, 2, 0x0f, &vec![0x55; 512 - 15]);
+        assert_eq!(feed(&mut plane, &io, A, &exact).forwarded, 1);
+        assert_eq!(io.take_outbound(), vec![(mapped(B), exact)]);
     }
 }

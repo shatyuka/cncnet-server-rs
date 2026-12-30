@@ -5,8 +5,10 @@ use clap::{ArgAction, Parser, value_parser};
 
 use crate::config::{
     DEFAULT_CLIENT_TIMEOUT, DEFAULT_IP_LIMIT, DEFAULT_MASTER_ANNOUNCE_INTERVAL, DEFAULT_MASTER_SERVER_URL,
-    DEFAULT_MAX_CLIENTS, DEFAULT_MAX_PACKET_SIZE, DEFAULT_MAX_PINGS_GLOBAL, DEFAULT_MAX_PINGS_PER_IP,
-    DEFAULT_TUNNEL_V2_PORT, DEFAULT_TUNNEL_V3_PORT, LogLevel, Settings,
+    DEFAULT_MATCHMAKING_CLIENT_TIMEOUT, DEFAULT_MATCHMAKING_IP_LIMIT, DEFAULT_MATCHMAKING_MAX_CLIENTS,
+    DEFAULT_MATCHMAKING_MAX_RELAY_BYTES, DEFAULT_MAX_CLIENTS, DEFAULT_MAX_PACKET_SIZE,
+    DEFAULT_MAX_PINGS_GLOBAL, DEFAULT_MAX_PINGS_PER_IP, DEFAULT_TUNNEL_V2_PORT, DEFAULT_TUNNEL_V3_PORT,
+    DEFAULT_TUNNEL_V4_PORT, LogLevel, Settings,
 };
 
 #[derive(Debug)]
@@ -91,6 +93,20 @@ struct Cli {
         value_parser = value_parser!(u16).range(1024..=65534)
     )]
     tunnel_v2_port: u16,
+
+    /// Enable the V4 matchmaking server
+    #[arg(long, visible_alias = "v4", action = ArgAction::Set, num_args = 0..=1, default_value_t = false,
+          default_missing_value = "true", value_parser = BoolishValueParser::new())]
+    tunnel_v4: bool,
+
+    /// Port used for the V4 matchmaking UDP server
+    #[arg(
+        long,
+        value_name = "PORT",
+        default_value_t = DEFAULT_TUNNEL_V4_PORT,
+        value_parser = value_parser!(u16).range(1024..=65534)
+    )]
+    tunnel_v4_port: u16,
 
     /// Maximum clients allowed on the tunnel server
     #[arg(
@@ -184,6 +200,42 @@ struct Cli {
     #[arg(short = 't', long, value_name = "SECS", default_value_t = DEFAULT_CLIENT_TIMEOUT,
           value_parser = value_parser!(u64).range(30..))]
     client_timeout: u64,
+
+    /// Maximum clients allowed on the V4 matchmaking server
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = DEFAULT_MATCHMAKING_MAX_CLIENTS as u64,
+        value_parser = value_parser!(u64).range(2..)
+    )]
+    matchmaking_max_clients: u64,
+
+    /// Idle timeout in seconds for V4 matchmaking clients
+    #[arg(
+        long,
+        value_name = "SECS",
+        default_value_t = DEFAULT_MATCHMAKING_CLIENT_TIMEOUT,
+        value_parser = value_parser!(u64).range(10..)
+    )]
+    matchmaking_client_timeout: u64,
+
+    /// Maximum V4 matchmaking clients allowed per IP address
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = DEFAULT_MATCHMAKING_IP_LIMIT as u64,
+        value_parser = value_parser!(u64).range(1..=u64::from(u32::MAX))
+    )]
+    matchmaking_ip_limit: u64,
+
+    /// Maximum bytes in a relayed V4 matchmaking negotiation packet
+    #[arg(
+        long,
+        value_name = "BYTES",
+        default_value_t = DEFAULT_MATCHMAKING_MAX_RELAY_BYTES as u64,
+        value_parser = value_parser!(u64).range(64..=2048)
+    )]
+    matchmaking_max_relay_bytes: u64,
 }
 
 impl From<Cli> for Settings {
@@ -192,6 +244,8 @@ impl From<Cli> for Settings {
             name: cli.name,
             tunnel_v3_port: cli.tunnel_v3_port,
             tunnel_v2_port: cli.tunnel_v2_port,
+            tunnel_v4_enabled: cli.tunnel_v4,
+            tunnel_v4_port: cli.tunnel_v4_port,
             max_clients: cli.max_clients as usize,
             master_announce: cli.master_announce,
             master_password: cli.master_password,
@@ -209,6 +263,10 @@ impl From<Cli> for Settings {
             max_pings_per_ip: cli.max_pings_per_ip,
             master_announce_interval: cli.master_announce_interval,
             client_timeout: cli.client_timeout,
+            matchmaking_max_clients: cli.matchmaking_max_clients as usize,
+            matchmaking_client_timeout: cli.matchmaking_client_timeout,
+            matchmaking_ip_limit: cli.matchmaking_ip_limit as usize,
+            matchmaking_max_relay_bytes: cli.matchmaking_max_relay_bytes as usize,
             stun_ports: crate::config::DEFAULT_STUN_PORTS,
         }
     }
@@ -239,6 +297,8 @@ mod tests {
         let settings = run(&["--name", "DEV"]).unwrap();
         assert_eq!(settings.tunnel_v3_port, 50001);
         assert_eq!(settings.tunnel_v2_port, 50000);
+        assert!(!settings.tunnel_v4_enabled);
+        assert_eq!(settings.tunnel_v4_port, 50002);
         assert_eq!(settings.max_clients, 200);
         assert_eq!(settings.ip_limit, 8);
         assert_eq!(settings.max_packet_size, 2048);
@@ -246,6 +306,10 @@ mod tests {
         assert_eq!(settings.max_pings_per_ip, 20);
         assert_eq!(settings.master_announce_interval, 60);
         assert_eq!(settings.client_timeout, 60);
+        assert_eq!(settings.matchmaking_max_clients, 2000);
+        assert_eq!(settings.matchmaking_client_timeout, 25);
+        assert_eq!(settings.matchmaking_ip_limit, 32);
+        assert_eq!(settings.matchmaking_max_relay_bytes, 1200);
         assert_eq!(settings.log_level, LogLevel::Warning);
         assert!(settings.tunnel_v3_enabled && settings.tunnel_v2_enabled);
         assert!(settings.master_announce && settings.peer_to_peer);
@@ -267,6 +331,10 @@ mod tests {
             "51001",
             "--tunnel-v2-port",
             "51000",
+            "--tunnel-v4",
+            "true",
+            "--tunnel-v4-port",
+            "51002",
             "-m",
             "250",
             "--tunnel-v2",
@@ -293,11 +361,21 @@ mod tests {
             "false",
             "--peer-to-peer",
             "false",
+            "--matchmaking-max-clients",
+            "3000",
+            "--matchmaking-client-timeout",
+            "30",
+            "--matchmaking-ip-limit",
+            "16",
+            "--matchmaking-max-relay-bytes",
+            "1000",
         ])
         .unwrap();
         assert_eq!(settings.name, "Standard");
         assert_eq!(settings.tunnel_v3_port, 51001);
         assert_eq!(settings.tunnel_v2_port, 51000);
+        assert!(settings.tunnel_v4_enabled);
+        assert_eq!(settings.tunnel_v4_port, 51002);
         assert_eq!(settings.max_clients, 250);
         assert!(!settings.master_announce && !settings.peer_to_peer);
         assert!(!settings.tunnel_v2_enabled && settings.tunnel_v3_enabled);
@@ -307,6 +385,10 @@ mod tests {
         assert_eq!(settings.max_pings_per_ip, 5);
         assert_eq!(settings.master_announce_interval, 15);
         assert_eq!(settings.client_timeout, 90);
+        assert_eq!(settings.matchmaking_max_clients, 3000);
+        assert_eq!(settings.matchmaking_client_timeout, 30);
+        assert_eq!(settings.matchmaking_ip_limit, 16);
+        assert_eq!(settings.matchmaking_max_relay_bytes, 1000);
         assert_eq!(settings.log_level, LogLevel::Debug);
         assert_eq!(settings.master_password, "mpw");
         assert_eq!(settings.maintenance_password, "maint");
@@ -340,6 +422,8 @@ mod tests {
             "--master-announce=false",
             "--tunnel-v2",
             "false",
+            "--tunnel-v4",
+            "false",
         ])
         .unwrap();
         assert!(!bare.master_announce && bare.peer_to_peer);
@@ -360,6 +444,7 @@ mod tests {
         assert!(run(&["--name", "a;b"]).unwrap_err().contains(';'));
         assert!(run(&["--name", "x", "--tunnel-v3-port", "1023"]).is_err());
         assert!(run(&["--name", "x", "--tunnel-v3-port", "65535"]).is_err());
+        assert!(run(&["--name", "x", "--tunnel-v4-port", "1023"]).is_err());
         assert!(run(&["--name", "x", "-m", "1"]).is_err());
         assert!(run(&["--name", "x", "-i", "0"]).is_err());
         assert!(run(&["--name", "x", "--max-packet-size", "511"]).is_err());
@@ -381,6 +466,51 @@ mod tests {
         );
         assert!(run(&["--name", "x", "extra"]).is_err());
         assert!(run(&["--name", "x", "--max-pings-global", "70000"]).is_err());
+        assert!(run(&["--name", "x", "--matchmaking-max-clients", "1"]).is_err());
+        assert!(run(&["--name", "x", "--matchmaking-client-timeout", "9"]).is_err());
+        assert!(run(&["--name", "x", "--matchmaking-ip-limit", "0"]).is_err());
+        assert!(run(&["--name", "x", "--matchmaking-max-relay-bytes", "63"]).is_err());
+        assert!(run(&["--name", "x", "--matchmaking-max-relay-bytes", "2049"]).is_err());
+        assert!(
+            run(&[
+                "--name",
+                "x",
+                "--v4",
+                "--max-packet-size",
+                "512",
+                "--matchmaking-max-relay-bytes",
+                "2048"
+            ])
+            .unwrap_err()
+            .contains("MatchmakingMaxRelayBytes cannot exceed MaxPacketSize")
+        );
+        assert!(
+            run(&[
+                "--name",
+                "x",
+                "--v4",
+                "--max-packet-size",
+                "512",
+                "--matchmaking-max-relay-bytes",
+                "512"
+            ])
+            .is_ok()
+        );
+        assert!(
+            run(&[
+                "--name",
+                "x",
+                "--tunnel-v3",
+                "false",
+                "--tunnel-v2",
+                "false",
+                "--v4",
+                "true",
+                "--peer-to-peer",
+                "false",
+            ])
+            .is_ok()
+        );
         assert!(run(&["--name", "x", "--log-level", "Bad"]).is_err());
         assert!(run(&["--name", "x", "--master-server-url", "notaurl"]).is_err());
         assert!(run(&["--name", "x", "--master-server-url", "ftp://example.com/"]).is_err());

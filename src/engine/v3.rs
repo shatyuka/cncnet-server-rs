@@ -8,7 +8,10 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 
 use crate::config::Settings;
-use crate::protocol::v3::{COMMAND_DIGEST_LEN, Command, CommandFrame, Header, is_self_send};
+use crate::protocol::v3::{
+    COMMAND_DIGEST_LEN, COMMAND_RECEIVER_ID, Command, CommandFrame, Header, is_negotiation_packet,
+    is_self_send,
+};
 use crate::protocol::{Endpoint, normalize_ip};
 
 use super::ping::PingState;
@@ -20,10 +23,17 @@ struct Session {
     last_seen_secs: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Relay,
+    Matchmaking { max_relay_bytes: usize },
+}
+
 pub struct V3Engine {
     max_clients: usize,
     ip_limit: usize,
     client_timeout_secs: u64,
+    role: Role,
     maintenance: MaintenanceFlag,
     sessions: HashMap<u32, Session>,
     per_ip: HashMap<IpAddr, usize>,
@@ -34,6 +44,41 @@ pub struct V3Engine {
 
 impl V3Engine {
     pub fn new(settings: &Settings, maintenance: MaintenanceFlag, now_secs: u64) -> Self {
+        Self::with_limits(
+            settings,
+            maintenance,
+            now_secs,
+            settings.max_clients,
+            settings.ip_limit,
+            settings.client_timeout,
+            Role::Relay,
+        )
+    }
+
+    /// Matchmaking relays only client negotiation; it never handles maintenance commands.
+    pub fn new_matchmaking(settings: &Settings, maintenance: MaintenanceFlag, now_secs: u64) -> Self {
+        Self::with_limits(
+            settings,
+            maintenance,
+            now_secs,
+            settings.matchmaking_max_clients,
+            settings.matchmaking_ip_limit,
+            settings.matchmaking_client_timeout,
+            Role::Matchmaking {
+                max_relay_bytes: settings.matchmaking_max_relay_bytes,
+            },
+        )
+    }
+
+    fn with_limits(
+        settings: &Settings,
+        maintenance: MaintenanceFlag,
+        now_secs: u64,
+        max_clients: usize,
+        ip_limit: usize,
+        client_timeout_secs: u64,
+        role: Role,
+    ) -> Self {
         let password_digest = if settings.maintenance_password.is_empty() {
             None
         } else {
@@ -41,11 +86,12 @@ impl V3Engine {
             Some(Sha1::digest(settings.maintenance_password.as_bytes()).into())
         };
         Self {
-            max_clients: settings.max_clients,
-            ip_limit: settings.ip_limit,
-            client_timeout_secs: settings.client_timeout,
+            max_clients,
+            ip_limit,
+            client_timeout_secs,
+            role,
             maintenance,
-            sessions: HashMap::with_capacity(settings.max_clients.min(65536)),
+            sessions: HashMap::with_capacity(max_clients.min(65536)),
             per_ip: HashMap::new(),
             pings: PingState::new(settings),
             password_digest,
@@ -116,6 +162,15 @@ impl Engine for V3Engine {
         let receiver_id = header.receiver_id;
 
         if sender_id == 0 {
+            if matches!(self.role, Role::Matchmaking { .. }) {
+                if receiver_id == 0
+                    && PingState::matches(buf, sender_id, receiver_id)
+                    && let Some(len) = self.pings.try_accept(from.ip, now_secs)
+                {
+                    return Action::Echo(len);
+                }
+                return Action::None;
+            }
             if receiver_id == u32::MAX
                 && let Some(frame) = CommandFrame::parse(buf)
             {
@@ -132,6 +187,19 @@ impl Engine for V3Engine {
 
         if is_self_send(sender_id, receiver_id) || !from.is_usable() {
             return Action::None;
+        }
+
+        if let Role::Matchmaking { max_relay_bytes } = self.role {
+            let valid = if receiver_id == COMMAND_RECEIVER_ID {
+                false
+            } else if receiver_id == 0 {
+                buf.len() == crate::config::V3_HEADER_LEN
+            } else {
+                is_negotiation_packet(buf, max_relay_bytes)
+            };
+            if !valid {
+                return Action::None;
+            }
         }
 
         let now = now_secs;

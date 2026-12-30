@@ -6,6 +6,7 @@ CnCNet tunnel server in Rust.
 
 - V2: UDP/TCP 50000
 - V3: UDP 50001
+- V4 matchmaking: UDP 50002 (opt-in)
 - STUN: UDP 3478 and 8054
 
 ## Build
@@ -25,6 +26,8 @@ cncnet-tunnel --name "My Server"
 -n, --name <NAME>                      Server name (required)
     --tunnel-v3-port <PORT>            V3 tunnel UDP port (default 50001)
     --tunnel-v2-port <PORT>            V2 tunnel UDP and HTTP port (default 50000)
+    --tunnel-v4, --v4 [BOOL]           Enable V4 matchmaking UDP server (default false)
+    --tunnel-v4-port <PORT>            V4 matchmaking UDP port (default 50002)
 -m, --max-clients <N>                  Max tunnel clients (default 200)
     --master-announce [BOOL]           Enable master heartbeats (default true)
     --master-password <PASSWORD>       Master heartbeat password
@@ -42,6 +45,10 @@ cncnet-tunnel --name "My Server"
     --max-pings-per-ip <N>             Ping replies per IP per 60-second window (default 20)
     --master-announce-interval <SECS>  Heartbeat/cleanup interval (default 60)
 -t, --client-timeout <SECS>            Client timeout (default 60)
+    --matchmaking-max-clients <N>      V4 matchmaking client limit, at least 2 (default 2000)
+    --matchmaking-client-timeout <SECS> V4 matchmaking idle timeout, at least 10 (default 25)
+    --matchmaking-ip-limit <N>         V4 matchmaking clients per IP, at least 1 (default 32)
+    --matchmaking-max-relay-bytes <BYTES>  Max relayed V4 negotiation packet, 64..=2048 and <= --max-packet-size (default 1200)
 -h, --help                             Print help
 -V, --version                          Print version
 ```

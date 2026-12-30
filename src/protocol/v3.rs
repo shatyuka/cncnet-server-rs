@@ -11,6 +11,8 @@ pub const COMMAND_RECEIVER_ID: u32 = u32::MAX;
 pub const MAINTENANCE_OPCODE: u8 = V3_MAINTENANCE_OPCODE;
 pub const COMMAND_DIGEST_OFFSET: usize = V3_HEADER_LEN + 1;
 pub const COMMAND_DIGEST_LEN: usize = 20;
+pub const NEGOTIATION_MAGIC: &[u8; 6] = b"CNCNET";
+pub const MIN_NEGOTIATION_LEN: usize = V3_HEADER_LEN + NEGOTIATION_MAGIC.len() + 1;
 
 const _: () = assert!(COMMAND_DIGEST_OFFSET + COMMAND_DIGEST_LEN == V3_COMMAND_LEN);
 
@@ -71,4 +73,14 @@ impl<'a> CommandFrame<'a> {
 #[inline]
 pub fn is_self_send(sender_id: u32, receiver_id: u32) -> bool {
     sender_id == receiver_id && sender_id != 0
+}
+
+/// Whether a packet is a client-to-client V3 negotiation packet bounded for
+/// matchmaking relay. The magic immediately follows the 8-byte tunnel header.
+#[inline]
+pub fn is_negotiation_packet(buf: &[u8], max_len: usize) -> bool {
+    let magic = V3_HEADER_LEN..V3_HEADER_LEN + NEGOTIATION_MAGIC.len();
+    buf.len() >= MIN_NEGOTIATION_LEN
+        && buf.len() <= max_len
+        && buf.get(magic) == Some(NEGOTIATION_MAGIC.as_slice())
 }

@@ -247,6 +247,7 @@ mod windows_iphelper {
 pub struct Counters {
     pub v3_clients: usize,
     pub v2_clients: usize,
+    pub v4_clients: usize,
     pub v3_maintenance: bool,
     pub v2_maintenance: bool,
 }
@@ -255,6 +256,7 @@ pub struct Counters {
 pub enum Version {
     V2,
     V3,
+    V4,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -309,17 +311,23 @@ pub fn run_with_family<F>(
             let (clients, maintenance) = match announcement.version {
                 Version::V2 => (counts.v2_clients, counts.v2_maintenance),
                 Version::V3 => (counts.v3_clients, counts.v3_maintenance),
+                Version::V4 => (counts.v4_clients, false),
             };
             let version = match announcement.version {
                 Version::V2 => 2,
                 Version::V3 => 3,
+                Version::V4 => 4,
+            };
+            let max_clients = match announcement.version {
+                Version::V4 => settings.matchmaking_max_clients,
+                Version::V2 | Version::V3 => settings.max_clients,
             };
             let query = HeartbeatQuery {
                 version,
                 name: settings.name.clone(),
                 port: announcement.port,
                 clients,
-                max_clients: settings.max_clients,
+                max_clients,
                 master_password: settings.master_password.clone(),
                 maintenance,
                 address2: secondary,
@@ -473,6 +481,7 @@ mod tests {
                 move || Counters {
                     v3_clients: 5,
                     v2_clients: 3,
+                    v4_clients: 0,
                     v3_maintenance: false,
                     v2_maintenance: true,
                 },
@@ -495,6 +504,48 @@ mod tests {
         ));
         assert!(captured[0].ends_with("&masterpw=p%26w&maintenance=0&address2="));
         assert!(captured[1].ends_with("&masterpw=p%26w&maintenance=1&address2="));
+    }
+
+    #[test]
+    fn v4_announces_version_four_and_matchmaking_capacity() {
+        let settings = Settings {
+            name: "Matchmaking".to_string(),
+            tunnel_v4_port: 50002,
+            master_announce_interval: 1,
+            master_server_url: "http://127.0.0.1:1/announce".to_string(),
+            announce_ipv6: false,
+            announce_ipv4: false,
+            matchmaking_max_clients: 4321,
+            ..Settings::default()
+        };
+        let urls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let announcer = Box::new(CapturingAnnouncer(urls.clone()));
+        let shutdown = crate::host::Shutdown::new();
+        let stop = shutdown.clone();
+        let list = [Announcement {
+            version: Version::V4,
+            port: 50002,
+            dual_stack: true,
+        }];
+        let handle = std::thread::spawn(move || {
+            run(
+                Arc::new(settings),
+                &list,
+                announcer,
+                move || Counters {
+                    v4_clients: 7,
+                    ..Counters::default()
+                },
+                shutdown,
+            )
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        stop.request();
+        handle.join().unwrap();
+        let captured = urls.lock().unwrap();
+        assert!(captured[0].starts_with(
+            "http://127.0.0.1:1/announce?version=4&name=Matchmaking&port=50002&clients=7&maxclients=4321&masterpw=&maintenance=0&address2="
+        ));
     }
 
     #[test]
