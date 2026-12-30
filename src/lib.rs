@@ -7,6 +7,7 @@ pub mod engine;
 pub mod heartbeat;
 pub mod host;
 pub mod http;
+pub mod local_ip;
 pub mod logging;
 pub mod protocol;
 pub mod server;
@@ -155,7 +156,8 @@ mod in_memory_backend {
     pub fn v4_loop_with_settings(io: FakeIo, settings: Settings) -> DataPlaneLoop<V3Engine, FakeIo> {
         let clock = Clock::new();
         let maintenance = MaintenanceFlag::new();
-        let engine = V3Engine::new_matchmaking(&settings, maintenance.clone(), clock.now_secs());
+        let local_ips = crate::local_ip::LocalIps::default();
+        let engine = V3Engine::new_matchmaking(&settings, maintenance.clone(), clock.now_secs(), local_ips);
         DataPlaneLoop::new(engine, clock, settings.max_packet_size, move |_, _| Ok(io)).expect("loop")
     }
 
@@ -165,7 +167,8 @@ mod in_memory_backend {
     ) -> (DataPlaneLoop<V3Engine, FakeIo>, MaintenanceFlag) {
         let clock = Clock::new();
         let maintenance = MaintenanceFlag::new();
-        let engine = V3Engine::new(&settings, maintenance.clone(), Clock::new().now_secs());
+        let local_ips = crate::local_ip::LocalIps::default();
+        let engine = V3Engine::new(&settings, maintenance.clone(), Clock::new().now_secs(), local_ips);
         let plane =
             DataPlaneLoop::new(engine, clock, settings.max_packet_size, move |_, _| Ok(io)).expect("loop");
         (plane, maintenance)
@@ -177,7 +180,7 @@ mod in_memory_backend {
             ..v3_settings()
         };
         let clock = Clock::new();
-        let engine = V2Engine::new(&settings, MaintenanceFlag::new(), clock);
+        let engine = V2Engine::new_isolated(&settings, MaintenanceFlag::new(), clock);
         DataPlaneLoop::new(engine, clock, settings.max_packet_size, move |_, _| Ok(io)).expect("loop")
     }
 
@@ -375,6 +378,7 @@ mod data_plane_tests {
             &settings,
             crate::engine::MaintenanceFlag::new(),
             clock.now_secs(),
+            crate::local_ip::LocalIps::default(),
         );
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let io_calls = calls.clone();
@@ -471,6 +475,7 @@ mod data_plane_tests {
             &settings,
             crate::engine::MaintenanceFlag::new(),
             clock.now_secs(),
+            crate::local_ip::LocalIps::default(),
         );
         let io2 = io.clone();
         let mut plane = crate::server::DataPlaneLoop::new(engine, clock, 2048, move |_, _| Ok(io2)).unwrap();
@@ -502,7 +507,12 @@ mod data_plane_tests {
             client_timeout: 60,
             ..super::in_memory_backend::v3_settings()
         };
-        let mut engine = crate::engine::v3::V3Engine::new(&settings, MaintenanceFlag::new(), 1_000);
+        let mut engine = crate::engine::v3::V3Engine::new(
+            &settings,
+            MaintenanceFlag::new(),
+            1_000,
+            crate::local_ip::LocalIps::default(),
+        );
         let a1 = Endpoint::new("198.51.100.10".parse().unwrap(), 40000);
         let a2 = Endpoint::new("198.51.100.10".parse().unwrap(), 40001);
         let a3 = Endpoint::new("198.51.100.10".parse().unwrap(), 40002);
@@ -573,7 +583,12 @@ mod data_plane_tests {
             client_timeout: 30,
             ..super::in_memory_backend::v3_settings()
         };
-        let mut engine = crate::engine::v3::V3Engine::new(&settings, MaintenanceFlag::new(), 0);
+        let mut engine = crate::engine::v3::V3Engine::new(
+            &settings,
+            MaintenanceFlag::new(),
+            0,
+            crate::local_ip::LocalIps::default(),
+        );
         let a1 = Endpoint::new("198.51.100.10".parse().unwrap(), 40000);
         let a2 = Endpoint::new("198.51.100.10".parse().unwrap(), 40001);
         assert!(matches!(engine.handle(&v3(1, 2, b"a"), a1, 0), Action::None));
@@ -598,15 +613,24 @@ mod data_plane_tests {
             client_timeout: 60,
             ..super::in_memory_backend::v3_settings()
         };
-        let mut relay = crate::engine::v3::V3Engine::new(&relay_settings, MaintenanceFlag::new(), 0);
+        let mut relay = crate::engine::v3::V3Engine::new(
+            &relay_settings,
+            MaintenanceFlag::new(),
+            0,
+            crate::local_ip::LocalIps::default(),
+        );
         let matchmaking_settings = Settings {
             matchmaking_max_clients: 10,
             matchmaking_ip_limit: 1,
             matchmaking_client_timeout: 25,
             ..super::in_memory_backend::v3_settings()
         };
-        let mut matchmaking =
-            crate::engine::v3::V3Engine::new_matchmaking(&matchmaking_settings, MaintenanceFlag::new(), 0);
+        let mut matchmaking = crate::engine::v3::V3Engine::new_matchmaking(
+            &matchmaking_settings,
+            MaintenanceFlag::new(),
+            0,
+            crate::local_ip::LocalIps::default(),
+        );
         let first = Endpoint::new("2001:db8:1:2::1".parse().unwrap(), 40000);
         let second = Endpoint::new("2001:db8:1:2::2".parse().unwrap(), 40001);
         let other_prefix = Endpoint::new("2001:db8:1:3::1".parse().unwrap(), 40002);
@@ -681,8 +705,11 @@ mod data_plane_tests {
             ..crate::config::Settings::default()
         };
         let clock = crate::clock::Clock::new();
-        let engine =
-            crate::engine::v2::V2Engine::new(&settings, crate::engine::MaintenanceFlag::new(), clock);
+        let engine = crate::engine::v2::V2Engine::new_isolated(
+            &settings,
+            crate::engine::MaintenanceFlag::new(),
+            clock,
+        );
         let mut plane =
             crate::server::DataPlaneLoop::new(engine, clock, settings.max_packet_size, move |_, _| {
                 Ok(io.clone())
@@ -807,7 +834,12 @@ mod data_plane_tests {
         };
         let clock = crate::clock::Clock::new();
         let maintenance = crate::engine::MaintenanceFlag::new();
-        let engine = crate::engine::v3::V3Engine::new(&settings, maintenance.clone(), clock.now_secs());
+        let engine = crate::engine::v3::V3Engine::new(
+            &settings,
+            maintenance.clone(),
+            clock.now_secs(),
+            crate::local_ip::LocalIps::default(),
+        );
         let mut plane =
             crate::server::DataPlaneLoop::new(engine, clock, settings.max_packet_size, move |_, _| {
                 Ok(io.clone())
@@ -1093,7 +1125,12 @@ mod data_plane_tests {
             ..super::in_memory_backend::v3_settings()
         };
         let maintenance = crate::engine::MaintenanceFlag::new();
-        let mut engine = crate::engine::v3::V3Engine::new_matchmaking(&settings, maintenance.clone(), 0);
+        let mut engine = crate::engine::v3::V3Engine::new_matchmaking(
+            &settings,
+            maintenance.clone(),
+            0,
+            crate::local_ip::LocalIps::default(),
+        );
         let digest: [u8; 20] = Sha1::digest(b"secretpw").into();
         let a = Endpoint::new("198.51.100.10".parse().unwrap(), 40000);
         assert!(matches!(

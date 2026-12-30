@@ -242,6 +242,11 @@ struct Cli {
     #[arg(short = 't', long, value_name = "SECS", default_value_t = DEFAULT_CLIENT_TIMEOUT,
           value_parser = value_parser!(u64).range(30..))]
     client_timeout: u64,
+
+    /// Exempt local source addresses from per-IP rate limits
+    #[arg(long, action = ArgAction::Set, num_args = 0..=1, default_value_t = true,
+          default_missing_value = "true", value_parser = BoolishValueParser::new())]
+    local_ip_exempt: bool,
 }
 
 impl From<Cli> for Settings {
@@ -284,6 +289,7 @@ impl From<Cli> for Settings {
             master_announce_interval: cli.master_announce_interval,
             client_timeout: cli.client_timeout,
             stun_port: crate::config::DEFAULT_STUN_PORT,
+            local_ip_exempt: cli.local_ip_exempt,
         }
     }
 }
@@ -332,6 +338,7 @@ mod tests {
         assert!(settings.announce_ipv4);
         assert!(!settings.announce_ipv6);
         assert_eq!(settings.stun_port, 3478);
+        assert!(settings.local_ip_exempt);
         assert_eq!(
             settings.master_server_url,
             "https://cncnet.org/api/v1/master-announce"
@@ -385,6 +392,8 @@ mod tests {
             "16",
             "--matchmaking-max-relay-bytes",
             "1000",
+            "--local-ip-exempt",
+            "false",
         ])
         .unwrap();
         assert_eq!(settings.name, "Standard");
@@ -406,6 +415,7 @@ mod tests {
         assert_eq!(settings.matchmaking_client_timeout, 30);
         assert_eq!(settings.matchmaking_ip_limit, 16);
         assert_eq!(settings.matchmaking_max_relay_bytes, 1000);
+        assert!(!settings.local_ip_exempt);
         assert_eq!(settings.log_level, LogLevel::Debug);
         assert_eq!(settings.master_password, "mpw");
         assert_eq!(settings.maintenance_password, "maint");

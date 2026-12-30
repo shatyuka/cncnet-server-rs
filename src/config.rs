@@ -16,6 +16,7 @@ pub const DEFAULT_MAX_PINGS_GLOBAL: u16 = 1024;
 pub const DEFAULT_MAX_PINGS_PER_IP: u16 = 20;
 pub const DEFAULT_MASTER_ANNOUNCE_INTERVAL: u16 = 60;
 pub const DEFAULT_CLIENT_TIMEOUT: u64 = 60;
+pub const DEFAULT_LOCAL_IP_EXEMPT: bool = true;
 pub const DEFAULT_MASTER_SERVER_URL: &str = "https://cncnet.org/api/v1/master-announce";
 
 /// Fixed wire-protocol bounds.
@@ -105,6 +106,7 @@ pub struct Settings {
     pub matchmaking_ip_limit: usize,
     pub matchmaking_max_relay_bytes: usize,
     pub stun_port: u16,
+    pub local_ip_exempt: bool,
 }
 
 impl Default for Settings {
@@ -137,6 +139,7 @@ impl Default for Settings {
             matchmaking_ip_limit: DEFAULT_MATCHMAKING_IP_LIMIT,
             matchmaking_max_relay_bytes: DEFAULT_MATCHMAKING_MAX_RELAY_BYTES,
             stun_port: DEFAULT_STUN_PORT,
+            local_ip_exempt: DEFAULT_LOCAL_IP_EXEMPT,
         }
     }
 }

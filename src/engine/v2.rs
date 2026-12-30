@@ -3,7 +3,8 @@
 //! Identifiers come from the HTTP lobby endpoint (`GET /request?clients=N`).
 //! A reserved identifier binds to the first endpoint that sends with it;
 //! unbound slots are claimed by whichever endpoint sends first, subject to
-//! per-source binding limits and unknown-id sweep detection.
+//! per-source binding limits and unknown-id sweep detection. Local sources are
+//! exempt from those limits.
 //! Hosts reserve ids for players on other addresses, so UDP binding cannot be
 //! restricted to the requester address; spoofed source rotation remains a
 //! protocol-level limitation of V2.
@@ -13,6 +14,7 @@ use std::net::IpAddr;
 
 use crate::clock::Clock;
 use crate::config::Settings;
+use crate::local_ip::LocalIps;
 use crate::protocol::v2::{CLIENT_ID_BOUND, Header, MAX_LOBBY_CLIENTS, MAX_V2_CLIENTS, MIN_LOBBY_CLIENTS};
 use crate::protocol::{Endpoint, accounting_key};
 
@@ -37,14 +39,18 @@ struct ScanProbe {
 struct Slot {
     bound: Option<Endpoint>,
     requester: Option<IpAddr>,
+    requester_counted: bool,
+    bound_counted: bool,
     last_seen_secs: u64,
 }
 
 impl Slot {
-    fn reserved(now_secs: u64, requester: IpAddr) -> Self {
+    fn reserved(now_secs: u64, requester: IpAddr, requester_counted: bool) -> Self {
         Self {
             bound: None,
             requester: Some(accounting_key(requester)),
+            requester_counted,
+            bound_counted: false,
             last_seen_secs: now_secs,
         }
     }
@@ -64,10 +70,11 @@ pub struct V2Engine {
     scan_window_start_secs: u64,
     scan_window_secs: u64,
     pings: PingState,
+    local_ips: LocalIps,
 }
 
 impl V2Engine {
-    pub fn new(settings: &Settings, maintenance: MaintenanceFlag, clock: Clock) -> Self {
+    pub fn new(settings: &Settings, maintenance: MaintenanceFlag, clock: Clock, local_ips: LocalIps) -> Self {
         let scan_window_start_secs = clock.now_secs();
         Self {
             clock,
@@ -82,8 +89,14 @@ impl V2Engine {
             probe_table_saturated: false,
             scan_window_start_secs,
             scan_window_secs: u64::from(settings.master_announce_interval.max(1)),
-            pings: PingState::new(settings),
+            pings: PingState::new(settings, local_ips.clone()),
+            local_ips,
         }
+    }
+
+    #[cfg(test)]
+    pub fn new_isolated(settings: &Settings, maintenance: MaintenanceFlag, clock: Clock) -> Self {
+        Self::new(settings, maintenance, clock, LocalIps::default())
     }
 
     /// Number of slots currently holding either a reservation or a live client.
@@ -127,25 +140,35 @@ impl Engine for V2Engine {
 
         let now = now_secs;
         let source = accounting_key(from.ip);
+        let local_source = self.local_ips.is_local(from.ip);
         let source_capacity = self.per_source_capacity();
-        self.rotate_scan_window(now);
+        if !local_source {
+            self.rotate_scan_window(now);
+        }
         let Some(slot) = self.slots.get_mut(&header.sender_id) else {
-            self.note_unknown_sender_id(from.ip, header.sender_id, now);
+            if !local_source {
+                self.note_unknown_sender_id(from.ip, header.sender_id, now);
+            }
             return Action::None;
         };
         match slot.bound {
             None => {
-                let swept = match self.unknown_ids_by_source.get(&source) {
-                    Some(probe) => probe.count > MAX_UNKNOWN_IDS_PER_SOURCE,
-                    None => self.probe_table_saturated,
-                };
-                let bound_here = self.bound_per_source.get(&source).copied().unwrap_or(0);
-                if swept || bound_here >= source_capacity {
-                    return Action::None;
+                if !local_source {
+                    let swept = match self.unknown_ids_by_source.get(&source) {
+                        Some(probe) => probe.count > MAX_UNKNOWN_IDS_PER_SOURCE,
+                        None => self.probe_table_saturated,
+                    };
+                    let bound_here = self.bound_per_source.get(&source).copied().unwrap_or(0);
+                    if swept || bound_here >= source_capacity {
+                        return Action::None;
+                    }
                 }
                 slot.bound = Some(from);
+                slot.bound_counted = !local_source;
                 slot.last_seen_secs = now;
-                *self.bound_per_source.entry(source).or_insert(0) += 1;
+                if !local_source {
+                    *self.bound_per_source.entry(source).or_insert(0) += 1;
+                }
             }
             Some(bound) if bound == from => slot.last_seen_secs = now,
             Some(_) => return Action::None,
@@ -167,10 +190,14 @@ impl Engine for V2Engine {
         let mut expired_bound_sources = Vec::new();
         for slot in self.slots.values() {
             if now_secs.saturating_sub(slot.last_seen_secs) >= timeout {
-                if let Some(requester) = slot.requester {
+                if slot.requester_counted
+                    && let Some(requester) = slot.requester
+                {
                     expired_requesters.push(requester);
                 }
-                if let Some(bound) = slot.bound {
+                if slot.bound_counted
+                    && let Some(bound) = slot.bound
+                {
                     expired_bound_sources.push(accounting_key(bound.ip));
                 }
             }
@@ -279,12 +306,13 @@ impl V2Engine {
         if self.slots.len() + wanted > capacity {
             return Reservation::InsufficientCapacity;
         }
+        let local_requester = self.local_ips.is_local(requester);
         let requester = accounting_key(requester);
         let held = self.slots_per_requester.get(&requester).copied().unwrap_or(0);
         // Each requester prefix may hold at most one game, or more when the
         // operator raises ip_limit. Reserving more slots is not allowed to
         // multiply that budget by the per-request batch size.
-        if held + wanted > self.per_source_capacity() {
+        if !local_requester && held + wanted > self.per_source_capacity() {
             return Reservation::RequesterLimit;
         }
         let mut ids = Vec::with_capacity(wanted);
@@ -295,8 +323,10 @@ impl V2Engine {
             if attempts <= random_attempts {
                 let candidate = random_client_id();
                 if !self.slots.contains_key(&candidate) {
-                    self.slots
-                        .insert(candidate, Slot::reserved(self.clock.now_secs(), requester));
+                    self.slots.insert(
+                        candidate,
+                        Slot::reserved(self.clock.now_secs(), requester, !local_requester),
+                    );
                     ids.push(candidate as i32);
                 }
                 continue;
@@ -314,11 +344,15 @@ impl V2Engine {
                 }
                 return Reservation::InsufficientCapacity;
             };
-            self.slots
-                .insert(candidate, Slot::reserved(self.clock.now_secs(), requester));
+            self.slots.insert(
+                candidate,
+                Slot::reserved(self.clock.now_secs(), requester, !local_requester),
+            );
             ids.push(candidate as i32);
         }
-        *self.slots_per_requester.entry(requester).or_insert(0) += wanted;
+        if !local_requester {
+            *self.slots_per_requester.entry(requester).or_insert(0) += wanted;
+        }
         Reservation::Granted(ids)
     }
 
@@ -333,7 +367,10 @@ impl V2Engine {
                 .slots
                 .get(&slot_id)
                 .is_some_and(|slot| slot.bound.is_none() && slot.requester == Some(requester));
-            if removable && self.slots.remove(&slot_id).is_some() {
+            if removable
+                && let Some(slot) = self.slots.remove(&slot_id)
+                && slot.requester_counted
+            {
                 self.decrement_requester(requester);
             }
         }
@@ -390,10 +427,12 @@ mod tests {
             max_clients: MAX_V2_CLIENTS + 128,
             ..Settings::default()
         };
-        let mut engine = V2Engine::new(&settings, MaintenanceFlag::new(), Clock::new());
+        let mut engine = V2Engine::new_isolated(&settings, MaintenanceFlag::new(), Clock::new());
         engine.slots.clear();
         for id in 1..=MAX_V2_CLIENTS as u16 {
-            engine.slots.insert(id, Slot::reserved(0, requester("127.0.0.1")));
+            engine
+                .slots
+                .insert(id, Slot::reserved(0, requester("127.0.0.1"), true));
         }
         assert!(matches!(
             engine.reserve(2, requester("127.0.0.1")),
@@ -408,10 +447,12 @@ mod tests {
             max_clients: MAX_V2_CLIENTS,
             ..Settings::default()
         };
-        let mut engine = V2Engine::new(&settings, MaintenanceFlag::new(), Clock::new());
+        let mut engine = V2Engine::new_isolated(&settings, MaintenanceFlag::new(), Clock::new());
         engine.slots.clear();
         for id in 1..=(MAX_V2_CLIENTS - 3) as u16 {
-            engine.slots.insert(id, Slot::reserved(0, requester("127.0.0.1")));
+            engine
+                .slots
+                .insert(id, Slot::reserved(0, requester("127.0.0.1"), true));
         }
         let Reservation::Granted(ids) = engine.reserve(3, requester("127.0.0.1")) else {
             panic!("reserve should find the remaining free IDs");
@@ -432,7 +473,7 @@ mod tests {
             client_timeout: 60,
             ..Settings::default()
         };
-        let mut engine = V2Engine::new(&settings, MaintenanceFlag::new(), Clock::new());
+        let mut engine = V2Engine::new_isolated(&settings, MaintenanceFlag::new(), Clock::new());
         let a = requester("198.51.100.10");
         let b = requester("203.0.113.20");
         assert!(matches!(engine.reserve(8, a), Reservation::Granted(ref ids) if ids.len() == 8));
@@ -450,7 +491,7 @@ mod tests {
             client_timeout: 30,
             ..Settings::default()
         };
-        let mut engine = V2Engine::new(&settings, MaintenanceFlag::new(), Clock::new());
+        let mut engine = V2Engine::new_isolated(&settings, MaintenanceFlag::new(), Clock::new());
         let a = requester("198.51.100.10");
         assert!(matches!(engine.reserve(8, a), Reservation::Granted(_)));
         assert!(matches!(engine.reserve(2, a), Reservation::RequesterLimit));
@@ -466,7 +507,7 @@ mod tests {
             ip_limit: 1,
             ..Settings::default()
         };
-        let mut engine = V2Engine::new(&settings, MaintenanceFlag::new(), Clock::new());
+        let mut engine = V2Engine::new_isolated(&settings, MaintenanceFlag::new(), Clock::new());
         let v4 = requester("198.51.100.10");
         let mapped = requester("::ffff:198.51.100.10");
         assert!(matches!(engine.reserve(8, v4), Reservation::Granted(_)));
@@ -475,7 +516,7 @@ mod tests {
 
     #[test]
     fn default_requester_capacity_is_one_game_not_ip_limit_times_eight() {
-        let mut engine = V2Engine::new(&settings(), MaintenanceFlag::new(), Clock::new());
+        let mut engine = V2Engine::new_isolated(&settings(), MaintenanceFlag::new(), Clock::new());
         let a = requester("198.51.100.10");
         assert!(matches!(engine.reserve(8, a), Reservation::Granted(ref ids) if ids.len() == 8));
         assert!(matches!(engine.reserve(2, a), Reservation::RequesterLimit));
@@ -484,7 +525,7 @@ mod tests {
 
     #[test]
     fn four_requester_sources_cannot_fill_v2_capacity() {
-        let mut engine = V2Engine::new(&settings(), MaintenanceFlag::new(), Clock::new());
+        let mut engine = V2Engine::new_isolated(&settings(), MaintenanceFlag::new(), Clock::new());
         for i in 0..4u8 {
             let source = IpAddr::from([198, 51, 100, 10 + i]);
             assert!(matches!(engine.reserve(8, source), Reservation::Granted(_)));
@@ -500,7 +541,7 @@ mod tests {
 
     #[test]
     fn unknown_id_sweep_blocks_unbound_claims_until_next_window() {
-        let mut engine = V2Engine::new(&settings(), MaintenanceFlag::new(), Clock::new());
+        let mut engine = V2Engine::new_isolated(&settings(), MaintenanceFlag::new(), Clock::new());
         let Reservation::Granted(ids) = engine.reserve(8, requester("198.51.100.10")) else {
             panic!("reservation failed");
         };
@@ -541,7 +582,7 @@ mod tests {
 
     #[test]
     fn repeating_one_stale_id_is_not_treated_as_a_sweep() {
-        let mut engine = V2Engine::new(&settings(), MaintenanceFlag::new(), Clock::new());
+        let mut engine = V2Engine::new_isolated(&settings(), MaintenanceFlag::new(), Clock::new());
         let Reservation::Granted(ids) = engine.reserve(2, requester("198.51.100.10")) else {
             panic!("reservation failed");
         };
@@ -564,7 +605,7 @@ mod tests {
 
     #[test]
     fn one_source_cannot_bind_more_than_one_game_worth_of_slots() {
-        let mut engine = V2Engine::new(&settings(), MaintenanceFlag::new(), Clock::new());
+        let mut engine = V2Engine::new_isolated(&settings(), MaintenanceFlag::new(), Clock::new());
         let Reservation::Granted(first) = engine.reserve(8, requester("198.51.100.10")) else {
             panic!("first reservation failed");
         };
@@ -600,7 +641,7 @@ mod tests {
 
     #[test]
     fn expiry_releases_requester_and_bound_source_accounting() {
-        let mut engine = V2Engine::new(&settings(), MaintenanceFlag::new(), Clock::new());
+        let mut engine = V2Engine::new_isolated(&settings(), MaintenanceFlag::new(), Clock::new());
         let owner = requester("198.51.100.10");
         let Reservation::Granted(ids) = engine.reserve(8, owner) else {
             panic!("reservation failed");
@@ -621,7 +662,7 @@ mod tests {
 
     #[test]
     fn ipv6_prefix_shares_requester_and_bound_accounting() {
-        let mut engine = V2Engine::new(&settings(), MaintenanceFlag::new(), Clock::new());
+        let mut engine = V2Engine::new_isolated(&settings(), MaintenanceFlag::new(), Clock::new());
         let same_prefix_a = requester("2001:db8:1:2::1");
         let same_prefix_b = requester("2001:db8:1:2::2");
         let other_prefix = requester("2001:db8:1:3::1");
@@ -666,7 +707,7 @@ mod tests {
 
     #[test]
     fn ipv6_prefix_shares_unknown_id_scan_accounting() {
-        let mut engine = V2Engine::new(&settings(), MaintenanceFlag::new(), Clock::new());
+        let mut engine = V2Engine::new_isolated(&settings(), MaintenanceFlag::new(), Clock::new());
         let Reservation::Granted(ids) = engine.reserve(2, requester("198.51.100.10")) else {
             panic!("reservation failed");
         };
@@ -703,7 +744,7 @@ mod tests {
 
     #[test]
     fn full_probe_table_still_tracks_new_sources() {
-        let mut engine = V2Engine::new(&settings(), MaintenanceFlag::new(), Clock::new());
+        let mut engine = V2Engine::new_isolated(&settings(), MaintenanceFlag::new(), Clock::new());
         let Reservation::Granted(ids) = engine.reserve(8, requester("198.51.100.10")) else {
             panic!("reservation failed");
         };
@@ -749,7 +790,7 @@ mod tests {
 
     #[test]
     fn blocked_sources_survive_probe_table_saturation() {
-        let mut engine = V2Engine::new(&settings(), MaintenanceFlag::new(), Clock::new());
+        let mut engine = V2Engine::new_isolated(&settings(), MaintenanceFlag::new(), Clock::new());
         let Reservation::Granted(ids) = engine.reserve(8, requester("198.51.100.10")) else {
             panic!("reservation failed");
         };
@@ -803,7 +844,7 @@ mod tests {
 
     #[test]
     fn blocked_source_can_still_keepalive_bound_slot() {
-        let mut engine = V2Engine::new(&settings(), MaintenanceFlag::new(), Clock::new());
+        let mut engine = V2Engine::new_isolated(&settings(), MaintenanceFlag::new(), Clock::new());
         let Reservation::Granted(ids) = engine.reserve(8, requester("198.51.100.10")) else {
             panic!("reservation failed");
         };
@@ -841,7 +882,7 @@ mod tests {
             ip_limit: 32,
             ..settings()
         };
-        let mut engine = V2Engine::new(&settings, MaintenanceFlag::new(), Clock::new());
+        let mut engine = V2Engine::new_isolated(&settings, MaintenanceFlag::new(), Clock::new());
         let owner = requester("198.51.100.10");
         let mut owned = Vec::new();
         for _ in 0..4 {
@@ -877,5 +918,202 @@ mod tests {
             engine.slots.get(&(extra[0] as u16)).expect("slot").bound,
             Some(other_source)
         );
+    }
+
+    #[test]
+    fn local_ip_is_exempt_from_v2_reservation_and_binding_limits() {
+        let settings = Settings {
+            max_clients: 200,
+            ip_limit: 1,
+            client_timeout: 60,
+            ..Settings::default()
+        };
+        let local = requester("192.0.2.10");
+        let mapped_local = requester("::ffff:192.0.2.10");
+        let local_ips = LocalIps::from_ips([local, requester("127.0.0.1"), requester("::1")]);
+        let mut engine = V2Engine::new(&settings, MaintenanceFlag::new(), Clock::new(), local_ips.clone());
+        let local_endpoint = endpoint("192.0.2.10", 40000);
+        let mapped_endpoint = endpoint("::ffff:192.0.2.10", 40001);
+        engine.handle(&v2_packet(30_000, 0, b""), mapped_endpoint, 0);
+        let mut local_ids = Vec::new();
+        for requester_ip in [local, mapped_local, requester("127.0.0.1"), requester("::1")] {
+            for _ in 0..3 {
+                let Reservation::Granted(ids) = engine.reserve(8, requester_ip) else {
+                    panic!("local requester must not hit the per-IP slot cap");
+                };
+                local_ids.extend(ids);
+            }
+            for &id in &local_ids {
+                engine.handle(&v2_packet(id as u16, 0, b""), local_endpoint, 0);
+            }
+        }
+        assert_eq!(local_ids.len(), 96);
+        for &id in &local_ids {
+            assert_eq!(
+                engine.slots.get(&(id as u16)).expect("slot").bound,
+                Some(local_endpoint)
+            );
+        }
+        assert!(engine.slots_per_requester.is_empty());
+        assert!(engine.bound_per_source.is_empty());
+
+        let remote_endpoint = endpoint("203.0.113.20", 40002);
+        let Reservation::Granted(ids) = engine.reserve(8, requester("203.0.113.20")) else {
+            panic!("reservation failed");
+        };
+        for &id in &ids {
+            engine.handle(&v2_packet(id as u16, 0, b""), remote_endpoint, 0);
+        }
+        assert_eq!(
+            engine.bound_per_source.get(&accounting_key(remote_endpoint.ip)),
+            Some(&8)
+        );
+        let mapped_local_endpoint = endpoint("::ffff:192.0.2.10", 40003);
+        let Reservation::Granted(extra) = engine.reserve(8, local) else {
+            panic!("reservation failed");
+        };
+        engine.handle(&v2_packet(extra[0] as u16, 0, b""), mapped_local_endpoint, 0);
+        assert_eq!(
+            engine.slots.get(&(extra[0] as u16)).expect("slot").bound,
+            Some(mapped_local_endpoint)
+        );
+    }
+
+    #[test]
+    fn local_ip_unknown_id_probes_never_saturate_v2_scan_detection() {
+        let settings = Settings {
+            ip_limit: 1,
+            ..settings()
+        };
+        let local = requester("192.0.2.10");
+        let mut engine = V2Engine::new(
+            &settings,
+            MaintenanceFlag::new(),
+            Clock::new(),
+            LocalIps::from_ips([local, requester("127.0.0.1"), requester("::1")]),
+        );
+        let local_endpoint = endpoint("192.0.2.10", 40000);
+        for unknown_id in (30_000u16..).take(MAX_UNKNOWN_IDS_PER_SOURCE * 2) {
+            engine.handle(&v2_packet(unknown_id, 0, b""), local_endpoint, 0);
+            engine.handle(
+                &v2_packet(unknown_id, 0, b""),
+                endpoint("::ffff:192.0.2.10", 40001),
+                0,
+            );
+        }
+        assert!(engine.unknown_ids_by_source.is_empty());
+        assert!(!engine.probe_table_saturated);
+
+        let Reservation::Granted(ids) = engine.reserve(8, local) else {
+            panic!("local reservation failed");
+        };
+        for &id in &ids {
+            engine.handle(&v2_packet(id as u16, 0, b""), local_endpoint, 0);
+            assert_eq!(
+                engine.slots.get(&(id as u16)).expect("slot").bound,
+                Some(local_endpoint)
+            );
+        }
+        assert_eq!(engine.claimed_count(), 8);
+
+        let remote = requester("203.0.113.20");
+        let Reservation::Granted(remote_ids) = engine.reserve(8, remote) else {
+            panic!("remote reservation failed");
+        };
+        let scanner = endpoint("198.51.100.99", 55555);
+        let mut unknown_id = 31_000u16;
+        let mut sent = 0usize;
+        while sent < MAX_UNKNOWN_IDS_PER_SOURCE + 1 {
+            if !remote_ids.contains(&(unknown_id as i32)) {
+                engine.handle(&v2_packet(unknown_id, 0, b""), scanner, 0);
+                sent += 1;
+            }
+            unknown_id += 1;
+        }
+        for &id in &remote_ids {
+            engine.handle(&v2_packet(id as u16, 0, b""), scanner, 1);
+            assert!(
+                engine.slots.get(&(id as u16)).expect("slot").bound.is_none(),
+                "blocked remote scanner must not claim {id}"
+            );
+        }
+        engine.handle(
+            &v2_packet(remote_ids[0] as u16, 0, b""),
+            endpoint("198.51.100.100", 55555),
+            1,
+        );
+        assert!(
+            engine
+                .slots
+                .get(&(remote_ids[0] as u16))
+                .expect("slot")
+                .bound
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn local_v2_lifecycle_does_not_decrement_same_64_remote_quotas() {
+        let local = requester("2001:db8:1:2::1");
+        let remote = requester("2001:db8:1:2::99");
+        let settings = Settings {
+            max_clients: 200,
+            ip_limit: 1,
+            client_timeout: 30,
+            ..Settings::default()
+        };
+        let mut engine = V2Engine::new(
+            &settings,
+            MaintenanceFlag::new(),
+            Clock::new(),
+            LocalIps::from_ips([requester("127.0.0.1"), local]),
+        );
+        let local_endpoint = endpoint("2001:db8:1:2::1", 40000);
+        let remote_endpoint = endpoint("2001:db8:1:2::99", 40001);
+
+        // Local reservations are not counted; remote reservations in the same
+        // /64 fill the requester quota.
+        let Reservation::Granted(local_ids) = engine.reserve(8, local) else {
+            panic!("local reservation failed");
+        };
+        assert!(engine.slots_per_requester.is_empty());
+        let Reservation::Granted(remote_ids) = engine.reserve(8, remote) else {
+            panic!("remote reservation failed");
+        };
+        assert_eq!(engine.slots_per_requester.get(&accounting_key(remote)), Some(&8));
+
+        // Bind all local slots at t=0 and remote slots at t=110.
+        for id in &local_ids {
+            engine.handle(&v2_packet(*id as u16, 0, b""), local_endpoint, 0);
+        }
+        assert_eq!(engine.bound_per_source.get(&accounting_key(local)), None);
+        for id in &remote_ids {
+            engine.handle(&v2_packet(*id as u16, 0, b""), remote_endpoint, 110);
+        }
+        assert_eq!(engine.bound_per_source.get(&accounting_key(remote)), Some(&8));
+
+        // Local slots expire; remote slots refreshed at t=110 remain.
+        assert_eq!(engine.expire(131), 8);
+        assert_eq!(engine.slots_per_requester.get(&accounting_key(remote)), Some(&8));
+        assert_eq!(engine.bound_per_source.get(&accounting_key(remote)), Some(&8));
+
+        // Cancelling a local reservation must not clear the remote quota.
+        let Reservation::Granted(cancelled_local) = engine.reserve(8, local) else {
+            panic!("local reservation failed");
+        };
+        engine.cancel_reservation(&cancelled_local, local);
+        assert_eq!(engine.slots_per_requester.get(&accounting_key(remote)), Some(&8));
+        assert_eq!(engine.bound_per_source.get(&accounting_key(remote)), Some(&8));
+        assert!(matches!(engine.reserve(2, remote), Reservation::RequesterLimit));
+
+        // Binding a local slot and expiring it must leave remote accounting intact.
+        let Reservation::Granted(local_bound) = engine.reserve(8, local) else {
+            panic!("local reservation failed");
+        };
+        let local_bound_id = local_bound[0] as u16;
+        engine.handle(&v2_packet(local_bound_id, 0, b""), local_endpoint, 131);
+        assert_eq!(engine.expire(132), 9);
+        assert_eq!(engine.bound_per_source.get(&accounting_key(remote)), Some(&8));
+        assert_eq!(engine.slots_per_requester.get(&accounting_key(remote)), Some(&8));
     }
 }

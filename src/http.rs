@@ -21,6 +21,7 @@ use crate::config::Settings;
 use crate::engine::IpCounter;
 use crate::engine::MaintenanceFlag;
 use crate::engine::v2::{MAX_REQUESTS_GLOBAL, Reservation};
+use crate::local_ip::LocalIps;
 use crate::server::DatapathHandle;
 
 pub(crate) const MAX_CONCURRENT_CONTROL_RPCS: usize = 32;
@@ -153,16 +154,18 @@ pub struct RequestLimiter {
     clock: crate::clock::Clock,
     window_start_secs: u64,
     window_secs: u64,
+    local_ips: LocalIps,
 }
 
 impl RequestLimiter {
-    pub fn new(limit_per_source: u32, window_secs: u64) -> Self {
+    pub fn new(limit_per_source: u32, window_secs: u64, local_ips: LocalIps) -> Self {
         Self {
             counts: IpCounter::default(),
             limit_per_source,
             clock: crate::clock::Clock::new(),
             window_start_secs: 0,
             window_secs: window_secs.max(1),
+            local_ips,
         }
     }
 
@@ -172,6 +175,9 @@ impl RequestLimiter {
     }
 
     pub fn allow_at(&mut self, ip: IpAddr, now_secs: u64) -> bool {
+        if self.local_ips.is_local(ip) {
+            return true;
+        }
         let ip = crate::protocol::accounting_key(ip);
         if now_secs.saturating_sub(self.window_start_secs) >= self.window_secs {
             self.counts.clear();
@@ -211,14 +217,19 @@ enum PendingControl {
 
 impl ControlContext {
     /// Limiter window follows `--master-announce-interval`.
-    pub fn new(settings: Settings, maintenance: MaintenanceFlag, datapath: DatapathHandle) -> Self {
+    pub fn new(
+        settings: Settings,
+        maintenance: MaintenanceFlag,
+        datapath: DatapathHandle,
+        local_ips: LocalIps,
+    ) -> Self {
         let limit = settings.ip_limit as u32;
         let window = settings.master_announce_interval.max(1) as u64;
         Self {
             settings,
             maintenance,
             datapath,
-            limiter: RequestLimiter::new(limit, window),
+            limiter: RequestLimiter::new(limit, window, local_ips),
         }
     }
 
@@ -617,8 +628,11 @@ mod tests {
         settings: Settings,
     ) -> (ControlContext, std::sync::mpsc::Sender<crate::server::Control>) {
         let clock = crate::clock::Clock::new();
-        let engine =
-            crate::engine::v2::V2Engine::new(&settings, crate::engine::MaintenanceFlag::new(), clock);
+        let engine = crate::engine::v2::V2Engine::new_isolated(
+            &settings,
+            crate::engine::MaintenanceFlag::new(),
+            clock,
+        );
         let (control_tx, control_rx) = std::sync::mpsc::channel::<crate::server::Control>();
         std::thread::spawn(move || {
             let mut engine = engine;
@@ -630,7 +644,7 @@ mod tests {
             settings: settings.clone(),
             maintenance: crate::engine::MaintenanceFlag::new(),
             datapath: crate::server::DatapathHandle::from_sender(control_tx.clone()),
-            limiter: RequestLimiter::new(settings.ip_limit as u32, 60),
+            limiter: RequestLimiter::new(settings.ip_limit as u32, 60, LocalIps::default()),
         };
         (context, control_tx)
     }
@@ -769,7 +783,7 @@ mod tests {
             settings,
             maintenance: crate::engine::MaintenanceFlag::new(),
             datapath: crate::server::DatapathHandle::from_sender(control_tx),
-            limiter: RequestLimiter::new(8, 60),
+            limiter: RequestLimiter::new(8, 60, LocalIps::default()),
         };
         let server = start(context).expect("start HTTP server");
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
@@ -847,7 +861,7 @@ mod tests {
             settings,
             maintenance: crate::engine::MaintenanceFlag::new(),
             datapath: crate::server::DatapathHandle::from_sender(control_tx),
-            limiter: RequestLimiter::new(8, 60),
+            limiter: RequestLimiter::new(8, 60, LocalIps::default()),
         };
         let server = match bind_and_serve(context, Some(0), true) {
             Ok(server) => server,
@@ -909,7 +923,7 @@ mod tests {
 
     #[test]
     fn limiter_enforces_per_ip_limit_within_window_and_resets() {
-        let mut limiter = RequestLimiter::new(2, 60);
+        let mut limiter = RequestLimiter::new(2, 60, LocalIps::default());
         let ip: IpAddr = "203.0.113.5".parse().unwrap();
         let other: IpAddr = "203.0.113.6".parse().unwrap();
         let base = limiter.window_start_secs;
@@ -922,7 +936,7 @@ mod tests {
 
     #[test]
     fn limiter_shares_ipv6_64_and_separates_other_prefixes() {
-        let mut limiter = RequestLimiter::new(2, 60);
+        let mut limiter = RequestLimiter::new(2, 60, LocalIps::default());
         let base = limiter.window_start_secs;
         let first: IpAddr = "2001:db8:1:2::1".parse().unwrap();
         let second: IpAddr = "2001:db8:1:2::2".parse().unwrap();
@@ -932,6 +946,75 @@ mod tests {
         assert!(!limiter.allow_at(first, base));
         assert!(!limiter.allow_at(second, base));
         assert!(limiter.allow_at(other_prefix, base));
+    }
+
+    #[test]
+    fn limiter_exempts_local_and_does_not_consume_remote_slots() {
+        let local: IpAddr = "192.0.2.10".parse().unwrap();
+        let remote: IpAddr = "203.0.113.5".parse().unwrap();
+        let mut limiter = RequestLimiter::new(
+            1,
+            60,
+            LocalIps::from_ips([
+                local,
+                "127.0.0.1".parse().unwrap(),
+                "::1".parse().unwrap(),
+                "::ffff:192.0.2.10".parse().unwrap(),
+            ]),
+        );
+        let base = limiter.window_start_secs;
+        for _ in 0..10 {
+            assert!(limiter.allow_at(local, base));
+            assert!(limiter.allow_at("::ffff:192.0.2.10".parse().unwrap(), base));
+            assert!(limiter.allow_at("127.0.0.1".parse().unwrap(), base));
+            assert!(limiter.allow_at("::1".parse().unwrap(), base));
+        }
+        assert!(limiter.counts.is_empty());
+        assert!(limiter.allow_at(remote, base));
+        assert!(!limiter.allow_at(remote, base));
+        assert!(limiter.allow_at(local, base));
+    }
+
+    #[test]
+    fn local_control_requests_are_not_limited_when_ip_limit_is_one() {
+        let settings = Settings {
+            ip_limit: 1,
+            master_announce_interval: 60,
+            maintenance_password: "pw".to_string(),
+            ..Settings::default()
+        };
+        let (mut context, _control) = control_with_v2_engine(settings);
+        // Rebuild the data-plane engine with loopback marked local as in production.
+        let clock = crate::clock::Clock::new();
+        let engine = crate::engine::v2::V2Engine::new(
+            &context.settings,
+            crate::engine::MaintenanceFlag::new(),
+            clock,
+            LocalIps::from_ips(["127.0.0.1".parse().unwrap()]),
+        );
+        let (tx, rx) = std::sync::mpsc::channel::<crate::server::Control>();
+        std::thread::spawn(move || {
+            let mut engine = engine;
+            while let Ok(control) = rx.recv() {
+                crate::server::HandlesControl::handle_control(&mut engine, control, 0);
+            }
+        });
+        context.datapath = crate::server::DatapathHandle::from_sender(tx);
+        context.limiter = RequestLimiter::new(1, 60, LocalIps::from_ips(["127.0.0.1".parse().unwrap()]));
+        let local: IpAddr = "127.0.0.1".parse().unwrap();
+        let remote: IpAddr = "198.51.100.10".parse().unwrap();
+        for _ in 0..5 {
+            assert_eq!(context.handle("GET", "/request?clients=2", local).status, 200);
+            assert_eq!(context.handle("GET", "/status", local).status, 200);
+        }
+        assert_eq!(context.handle("GET", "/request?clients=2", remote).status, 200);
+        assert_eq!(context.handle("GET", "/request?clients=2", remote).status, 429);
+        assert_eq!(context.handle("GET", "/status", remote).status, 429);
+        assert_eq!(context.handle("GET", "/request?clients=2", local).status, 200);
+        assert_eq!(context.handle("GET", "/maintenance/pw", local).status, 200);
+        assert!(context.maintenance.load());
+        assert_eq!(context.handle("GET", "/request?clients=2", local).status, 503);
+        assert_eq!(context.handle("GET", "/status", local).status, 200);
     }
 
     #[test]
@@ -946,7 +1029,7 @@ mod tests {
         let a: IpAddr = "198.51.100.10".parse().unwrap();
         let b: IpAddr = "203.0.113.20".parse().unwrap();
         let fresh_limiter = |context: &mut ControlContext| {
-            context.limiter = RequestLimiter::new(8, 60);
+            context.limiter = RequestLimiter::new(8, 60, LocalIps::default());
         };
 
         // ip_limit=2 permits two request-window admissions from A.

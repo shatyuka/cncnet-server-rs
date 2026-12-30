@@ -17,6 +17,7 @@ use crate::engine::v2::{Reservation, V2Engine};
 use crate::engine::v3::V3Engine;
 use crate::engine::{Action, Engine, MaintenanceFlag};
 use crate::host::Shutdown;
+use crate::local_ip::LocalIps;
 use crate::protocol::Endpoint;
 use crate::transport::{
     BATCH_SIZE, Backend, BatchStats, DatagramIo, DatagramSocket, IDLE_POLL, RecvBatch, SendBatch, StopFlag,
@@ -478,7 +479,12 @@ pub fn start_v3(settings: &Settings, shared: &Arc<Shared>) -> io::Result<Datapat
     )?;
     let port = socket.local_addr()?.port();
     let dual_stack = socket.is_dual_stack();
-    let engine = V3Engine::new(settings, shared.maintenance_v3.clone(), clock.now_secs());
+    let engine = V3Engine::new(
+        settings,
+        shared.maintenance_v3.clone(),
+        clock.now_secs(),
+        shared.local_ips.clone(),
+    );
     let datapath = spawn_datapath(
         DatapathConfig {
             name: "cncnet-v3",
@@ -509,7 +515,12 @@ pub fn start_v4(settings: &Settings, shared: &Arc<Shared>) -> io::Result<Datapat
     )?;
     let port = socket.local_addr()?.port();
     let dual_stack = socket.is_dual_stack();
-    let engine = V3Engine::new_matchmaking(settings, MaintenanceFlag::new(), clock.now_secs());
+    let engine = V3Engine::new_matchmaking(
+        settings,
+        MaintenanceFlag::new(),
+        clock.now_secs(),
+        shared.local_ips.clone(),
+    );
     let datapath = spawn_datapath(
         DatapathConfig {
             name: "cncnet-v4",
@@ -540,7 +551,12 @@ pub fn start_v2(settings: &Settings, shared: &Arc<Shared>) -> io::Result<Datapat
     )?;
     let port = socket.local_addr()?.port();
     let dual_stack = socket.is_dual_stack();
-    let engine = V2Engine::new(settings, shared.maintenance_v2.clone(), clock);
+    let engine = V2Engine::new(
+        settings,
+        shared.maintenance_v2.clone(),
+        clock,
+        shared.local_ips.clone(),
+    );
     let datapath = spawn_datapath(
         DatapathConfig {
             name: "cncnet-v2",
@@ -584,10 +600,16 @@ pub struct Shared {
     pub stats_v2: Arc<TunnelStats>,
     pub stats_v3: Arc<TunnelStats>,
     pub stats_v4: Arc<TunnelStats>,
+    pub local_ips: LocalIps,
 }
 
 impl Shared {
     pub fn new(settings: Settings, shutdown: Shutdown) -> Arc<Self> {
+        let local_ips = if settings.local_ip_exempt {
+            LocalIps::discover()
+        } else {
+            crate::local_ip::disabled()
+        };
         Arc::new(Self {
             settings,
             shutdown,
@@ -596,6 +618,7 @@ impl Shared {
             stats_v2: Arc::new(TunnelStats::default()),
             stats_v3: Arc::new(TunnelStats::default()),
             stats_v4: Arc::new(TunnelStats::default()),
+            local_ips,
         })
     }
 }
@@ -632,6 +655,18 @@ fn run_services(
     }
     tracing::info!(target: "cncnet_server::server", "Server {} starting.", settings.name);
     let shared = Shared::new(settings.clone(), shutdown.clone());
+    if settings.local_ip_exempt && !shared.local_ips.is_empty() {
+        let addresses = shared
+            .local_ips
+            .addresses()
+            .map(|ip| ip.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        tracing::info!(
+            target: "cncnet_server::server",
+            "Local IP rate-limit exemptions enabled for: {addresses}"
+        );
+    }
 
     guard.v2 = if settings.tunnel_v2_enabled {
         Some(start_v2(&settings, &shared).map_err(|e| {
@@ -665,14 +700,18 @@ fn run_services(
     };
 
     if let Some(v2path) = guard.v2.as_ref() {
-        let context =
-            http::ControlContext::new(settings.clone(), shared.maintenance_v2.clone(), v2path.handle());
+        let context = http::ControlContext::new(
+            settings.clone(),
+            shared.maintenance_v2.clone(),
+            v2path.handle(),
+            shared.local_ips.clone(),
+        );
         let server = http::start(context).map_err(|e| format!("failed to start V2 HTTP endpoint: {e}"))?;
         guard.http = Some(server);
     }
 
     if settings.peer_to_peer {
-        match stun::start(settings.stun_port, Clock::new()) {
+        match stun::start(settings.stun_port, Clock::new(), shared.local_ips.clone()) {
             Ok(server) => guard.stun.push(server),
             Err(err) => {
                 tracing::error!(target: "cncnet_server::server", "PeerToPeer UDP server failed on port {}: {err}", settings.stun_port)
@@ -959,7 +998,7 @@ mod tests {
     fn reserve_timeout_does_not_allocate_slots() {
         let settings = Settings::default();
         let clock = Clock::new();
-        let mut engine = V2Engine::new(&settings, MaintenanceFlag::new(), clock);
+        let mut engine = V2Engine::new_isolated(&settings, MaintenanceFlag::new(), clock);
         let (tx, rx) = mpsc::channel::<Control>();
         let worker = thread::spawn(move || {
             let Ok(control) = rx.recv() else {
@@ -981,7 +1020,7 @@ mod tests {
     #[test]
     fn reserve_reply_failure_rolls_back_slots() {
         let settings = Settings::default();
-        let mut engine = V2Engine::new(&settings, MaintenanceFlag::new(), Clock::new());
+        let mut engine = V2Engine::new_isolated(&settings, MaintenanceFlag::new(), Clock::new());
         let (reply, response) = mpsc::sync_channel(1);
         drop(response);
         engine.handle_control(

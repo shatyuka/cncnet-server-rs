@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 
 use crate::config::{PING_REQUEST_LEN, PING_RESPONSE_LEN, Settings};
+use crate::local_ip::LocalIps;
 use crate::protocol::accounting_key;
 
 pub const PING_WINDOW_SECS: u64 = 60;
@@ -18,10 +19,11 @@ pub(crate) struct ReplyBudget {
     max_tracked_keys: usize,
     budget_units: Option<u64>,
     last_refill_secs: u64,
+    local_ips: LocalIps,
 }
 
 impl ReplyBudget {
-    pub fn new(max_per_key: u32, max_global: u64) -> Self {
+    pub fn new(max_per_key: u32, max_global: u64, local_ips: LocalIps) -> Self {
         let max_tracked_keys = usize::try_from(max_global.saturating_mul(2))
             .unwrap_or(usize::MAX)
             .max(1);
@@ -33,6 +35,7 @@ impl ReplyBudget {
             max_tracked_keys,
             budget_units: None,
             last_refill_secs: 0,
+            local_ips,
         }
     }
 
@@ -40,6 +43,9 @@ impl ReplyBudget {
     pub fn try_acquire(&mut self, ip: IpAddr, now_secs: u64) -> bool {
         if self.max_per_key == 0 || self.max_global == 0 {
             return false;
+        }
+        if self.local_ips.is_local(ip) {
+            return true;
         }
 
         self.rotate(now_secs);
@@ -116,9 +122,13 @@ pub struct PingState {
 }
 
 impl PingState {
-    pub fn new(settings: &Settings) -> Self {
+    pub fn new(settings: &Settings, local_ips: LocalIps) -> Self {
         Self {
-            budget: ReplyBudget::new(settings.max_pings_per_ip as u32, settings.max_pings_global as u64),
+            budget: ReplyBudget::new(
+                settings.max_pings_per_ip as u32,
+                settings.max_pings_global as u64,
+                local_ips,
+            ),
         }
     }
 
@@ -128,7 +138,7 @@ impl PingState {
     }
 
     /// Returns the reply length when `ip` is within the per-prefix window and
-    /// the global reply budget.
+    /// the global reply budget. Configured local sources skip both quotas.
     #[inline]
     pub fn try_accept(&mut self, ip: IpAddr, now_secs: u64) -> Option<usize> {
         self.budget.try_acquire(ip, now_secs).then_some(PING_RESPONSE_LEN)
@@ -152,6 +162,7 @@ impl PingState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::IpAddr;
 
     fn settings(max_global: u16, max_per_ip: u16) -> Settings {
         Settings {
@@ -173,7 +184,7 @@ mod tests {
     #[test]
     fn per_ip_quota_is_shared_across_source_ports() {
         let ip: IpAddr = "8.8.8.8".parse().unwrap();
-        let mut state = PingState::new(&settings(10, 2));
+        let mut state = PingState::new(&settings(10, 2), LocalIps::default());
         assert_eq!(state.try_accept(ip, 1000), Some(12));
         assert_eq!(state.try_accept(ip, 1000), Some(12));
         assert_eq!(state.try_accept(ip, 1000), None);
@@ -186,7 +197,7 @@ mod tests {
     fn mapped_ipv4_shares_quota_with_ipv4() {
         let v4: IpAddr = "8.8.8.8".parse().unwrap();
         let mapped: IpAddr = "::ffff:8.8.8.8".parse().unwrap();
-        let mut state = PingState::new(&settings(10, 1));
+        let mut state = PingState::new(&settings(10, 1), LocalIps::default());
         assert_eq!(state.try_accept(v4, 0), Some(12));
         assert_eq!(state.try_accept(mapped, 1), None);
         assert_eq!(state.ip_count(), 1);
@@ -197,7 +208,7 @@ mod tests {
         let first: IpAddr = "2001:db8:1:2::1".parse().unwrap();
         let second: IpAddr = "2001:db8:1:2::2".parse().unwrap();
         let other_prefix: IpAddr = "2001:db8:1:3::1".parse().unwrap();
-        let mut state = PingState::new(&settings(10, 2));
+        let mut state = PingState::new(&settings(10, 2), LocalIps::default());
         assert_eq!(state.try_accept(first, 0), Some(12));
         assert_eq!(state.try_accept(second, 0), Some(12));
         assert_eq!(state.try_accept(first, 0), None);
@@ -209,7 +220,7 @@ mod tests {
     #[test]
     fn fixed_window_resets_per_ip_quotas() {
         let ip: IpAddr = "8.8.8.8".parse().unwrap();
-        let mut state = PingState::new(&settings(10, 2));
+        let mut state = PingState::new(&settings(10, 2), LocalIps::default());
         assert_eq!(state.try_accept(ip, 1_000), Some(12));
         assert_eq!(state.try_accept(ip, 1_000), Some(12));
         assert_eq!(state.try_accept(ip, 1_059), None);
@@ -221,7 +232,7 @@ mod tests {
     fn global_budget_refills_continuously_up_to_its_cap() {
         let ip: IpAddr = "8.8.8.8".parse().unwrap();
         let other: IpAddr = "1.1.1.1".parse().unwrap();
-        let mut state = PingState::new(&settings(2, 5));
+        let mut state = PingState::new(&settings(2, 5), LocalIps::default());
         assert_eq!(state.try_accept(ip, 0), Some(12));
         assert_eq!(state.try_accept(ip, 0), Some(12));
         assert_eq!(state.try_accept(other, 30), Some(12));
@@ -236,7 +247,7 @@ mod tests {
     fn over_limit_ip_does_not_spend_global_budget() {
         let noisy: IpAddr = "10.0.0.1".parse().unwrap();
         let other: IpAddr = "10.0.0.2".parse().unwrap();
-        let mut state = PingState::new(&settings(3, 1));
+        let mut state = PingState::new(&settings(3, 1), LocalIps::default());
         assert_eq!(state.try_accept(noisy, 0), Some(12));
         for _ in 0..100 {
             assert_eq!(state.try_accept(noisy, 0), None);
@@ -250,7 +261,7 @@ mod tests {
     fn global_budget_survives_per_ip_window_reset() {
         let ip: IpAddr = "8.8.8.8".parse().unwrap();
         let other: IpAddr = "1.1.1.1".parse().unwrap();
-        let mut state = PingState::new(&settings(1, 1));
+        let mut state = PingState::new(&settings(1, 1), LocalIps::default());
         assert_eq!(state.try_accept(ip, 0), Some(12));
         assert_eq!(state.try_accept(ip, 30), None);
         // At 60 seconds the per-IP window rotates independently of the global budget.
@@ -264,17 +275,79 @@ mod tests {
     #[test]
     fn zero_limits_disable_pings() {
         let ip: IpAddr = "1.1.1.1".parse().unwrap();
-        let mut state = PingState::new(&settings(0, 5));
+        let mut state = PingState::new(&settings(0, 5), LocalIps::default());
         assert_eq!(state.try_accept(ip, 1), None);
-        let mut state = PingState::new(&settings(10, 0));
+        let mut state = PingState::new(&settings(10, 0), LocalIps::default());
         assert_eq!(state.try_accept(ip, 1), None);
         assert_eq!(state.try_accept(ip, 2), None);
         assert_eq!(state.ip_count(), 0);
     }
 
     #[test]
+    fn local_ip_is_not_rate_limited_and_does_not_spend_global_budget() {
+        let local: IpAddr = "192.0.2.10".parse().unwrap();
+        let remote: IpAddr = "198.51.100.10".parse().unwrap();
+        let mut state = PingState::new(
+            &settings(1, 1),
+            LocalIps::from_ips([
+                local,
+                "127.0.0.1".parse().unwrap(),
+                "::1".parse().unwrap(),
+                "::ffff:192.0.2.10".parse().unwrap(),
+            ]),
+        );
+        for _ in 0..100 {
+            assert_eq!(state.try_accept(local, 0), Some(12));
+            assert_eq!(
+                state.try_accept("::ffff:192.0.2.10".parse().unwrap(), 0),
+                Some(12)
+            );
+            assert_eq!(state.try_accept("127.0.0.1".parse().unwrap(), 0), Some(12));
+            assert_eq!(state.try_accept("::1".parse().unwrap(), 0), Some(12));
+        }
+        assert_eq!(state.global_count(), 0);
+        assert_eq!(state.ip_count(), 0);
+        assert_eq!(state.try_accept(remote, 0), Some(12));
+        assert_eq!(state.try_accept(remote, 0), None);
+        assert_eq!(state.try_accept(local, 0), Some(12));
+    }
+
+    #[test]
+    fn local_ip_still_requires_positive_limits() {
+        let local: IpAddr = "192.0.2.10".parse().unwrap();
+        let remote: IpAddr = "198.51.100.10".parse().unwrap();
+        let local_ips = LocalIps::from_ips([local]);
+        for state_settings in [settings(0, 5), settings(10, 0), settings(0, 0)] {
+            let mut state = PingState::new(&state_settings, local_ips.clone());
+            assert_eq!(state.try_accept(local, 0), None);
+            assert_eq!(state.try_accept(remote, 0), None);
+            assert_eq!(state.global_count(), 0);
+        }
+    }
+
+    #[test]
+    fn loopback_is_not_exempt_on_an_empty_set() {
+        let state_settings = settings(1, 1);
+        let mut state = PingState::new(&state_settings, LocalIps::default());
+        assert_eq!(state.try_accept("127.0.0.1".parse().unwrap(), 0), Some(12));
+        assert_eq!(state.try_accept("127.0.0.1".parse().unwrap(), 0), None);
+        assert_eq!(state.global_count(), 1);
+    }
+
+    #[test]
+    fn local_ip_exemption_does_not_rotate_or_refill_quotas() {
+        let local: IpAddr = "192.0.2.10".parse().unwrap();
+        let remote: IpAddr = "198.51.100.10".parse().unwrap();
+        let mut state = PingState::new(&settings(1, 5), LocalIps::from_ips([local]));
+        assert_eq!(state.try_accept(remote, 0), Some(12));
+        assert_eq!(state.try_accept(local, 30), Some(12));
+        assert_eq!(state.try_accept(local, 59), Some(12));
+        assert_eq!(state.try_accept(remote, 59), None);
+    }
+
+    #[test]
     fn reply_budget_tracks_bounded_keys() {
-        let mut budget = ReplyBudget::new(20, 2);
+        let mut budget = ReplyBudget::new(20, 2, LocalIps::default());
         assert_eq!(budget.max_tracked_keys, 4);
         let addresses: Vec<IpAddr> = (0..5u8)
             .map(|index| IpAddr::from([198, 51, 100, index + 1]))

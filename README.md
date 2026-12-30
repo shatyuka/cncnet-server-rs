@@ -44,6 +44,7 @@ cncnet-server --name "My Server"
     --master-server-url <URL>                Master announce endpoint
 -i, --ip-limit <N>                           Per-IP limit (default 8)
     --peer-to-peer [BOOL]                    Enable STUN (UDP 3478, default true)
+    --local-ip-exempt [BOOL]                 Exempt local source IPs from rate limits (default true)
     --log-level <LEVEL>                      Log level (default warning)
     --announce-ipv4, --ipv4 [BOOL]           Announce IPv4 (default true)
     --announce-ipv6, --ipv6 [BOOL]           Announce IPv6 (default false)
