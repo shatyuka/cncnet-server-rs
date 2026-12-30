@@ -92,6 +92,7 @@ struct StunLoop<IO: DatagramIo> {
     tx: SendBatch,
     responder: StunResponder,
     stats: Arc<StunStats>,
+    dual_stack: bool,
 }
 
 impl<IO: DatagramIo> StunLoop<IO> {
@@ -124,7 +125,11 @@ impl<IO: DatagramIo> StunLoop<IO> {
                     .requests
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if let Some(bytes) = reply_for(slot, from, fill_random) {
-                    let target = SocketAddr::new(addr.ip(), addr.port());
+                    let target = if self.dual_stack {
+                        SocketAddr::new(addr.ip(), addr.port())
+                    } else {
+                        SocketAddr::new(crate::protocol::normalize_ip(addr.ip()), addr.port())
+                    };
                     if self.tx.push(&bytes, target) {
                         replies += 1;
                     }
@@ -158,6 +163,7 @@ pub struct StunServer {
     pub port: u16,
     pub stop: StopFlag,
     pub stats: Arc<StunStats>,
+    pub dual_stack: bool,
     thread: JoinHandle<()>,
 }
 
@@ -173,12 +179,14 @@ impl StunServer {
 }
 
 pub fn start(port: u16, clock: Clock) -> io::Result<StunServer> {
-    let socket = DatagramSocket::bind_dual_stack(port, Some(512 << 10), None)?;
+    let socket = DatagramSocket::bind(port, Some(512 << 10), None)?;
+    let dual_stack = socket.is_dual_stack();
     let bound = socket.local_addr()?;
     let stats = Arc::new(StunStats::default());
     let stop = StopFlag::new();
     let thread_stop = stop.clone();
     let thread_stats = stats.clone();
+    let socket_dual_stack = dual_stack;
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<io::Result<()>>(1);
     let thread = std::thread::Builder::new()
         .name(format!("cncnet-stun-{port}"))
@@ -201,6 +209,7 @@ pub fn start(port: u16, clock: Clock) -> io::Result<StunServer> {
                 tx,
                 responder: StunResponder::new(clock),
                 stats: thread_stats,
+                dual_stack: socket_dual_stack,
             };
             while !thread_stop.is_stopped() {
                 if let Err(err) = stun_loop.step() {
@@ -219,11 +228,16 @@ pub fn start(port: u16, clock: Clock) -> io::Result<StunServer> {
             return Err(io::Error::other("STUN thread failed to start"));
         }
     }
-    tracing::info!(target: "cncnet_tunnel::server", "PeerToPeer UDP server started on port {bound}.");
+    tracing::info!(
+        target: "cncnet_tunnel::server",
+        "PeerToPeer UDP server started on port {bound} ({}).",
+        if dual_stack { "dual-stack" } else { "IPv4-only" }
+    );
     Ok(StunServer {
         port: bound.port(),
         stop,
         stats,
+        dual_stack,
         thread,
     })
 }

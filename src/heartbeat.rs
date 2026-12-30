@@ -129,9 +129,12 @@ impl Announcer for HttpAnnouncer {
     }
 }
 
-/// Secondary address announced alongside the primary one.
-pub fn discover_secondary_address(settings: &Settings) -> Option<IpAddr> {
-    if !(settings.announce_ipv4 && settings.announce_ipv6) {
+/// Secondary address announced alongside the primary one. The primary address
+/// is the master server connection itself, so a secondary IPv6 address only
+/// makes sense when IPv4 is announced and the running listeners can accept
+/// IPv6 clients.
+pub fn discover_secondary_address(settings: &Settings, dual_stack: bool) -> Option<IpAddr> {
+    if !(settings.announce_ipv4 && settings.announce_ipv6 && dual_stack) {
         return None;
     }
     discover_public_ipv6().map(IpAddr::V6)
@@ -258,14 +261,32 @@ pub enum Version {
 pub struct Announcement {
     pub version: Version,
     pub port: u16,
+    /// Whether this tunnel's listener accepts IPv6 clients. A secondary IPv6
+    /// address is only advertised for announcements whose listener is dual-stack.
+    pub dual_stack: bool,
 }
 
 pub fn run<F>(
     settings: Arc<Settings>,
     announcements: &[Announcement],
+    announcer: Box<dyn Announcer>,
+    counters: F,
+    shutdown: crate::host::Shutdown,
+) where
+    F: Fn() -> Counters,
+{
+    run_with_family(settings, announcements, announcer, counters, shutdown, true)
+}
+
+/// Runs heartbeats; `dual_stack` reflects the bound listener family so a
+/// degraded IPv4-only server never advertises an unreachable IPv6 address.
+pub fn run_with_family<F>(
+    settings: Arc<Settings>,
+    announcements: &[Announcement],
     mut announcer: Box<dyn Announcer>,
     counters: F,
     shutdown: crate::host::Shutdown,
+    dual_stack: bool,
 ) where
     F: Fn() -> Counters,
 {
@@ -283,8 +304,8 @@ pub fn run<F>(
         }
         next = now + Duration::from_secs(interval_secs);
         let counts = counters();
-        let secondary = discover_secondary_address(&settings);
         for announcement in announcements {
+            let secondary = discover_secondary_address(&settings, announcement.dual_stack && dual_stack);
             let (clients, maintenance) = match announcement.version {
                 Version::V2 => (counts.v2_clients, counts.v2_maintenance),
                 Version::V3 => (counts.v3_clients, counts.v3_maintenance),
@@ -436,10 +457,12 @@ mod tests {
             Announcement {
                 version: Version::V3,
                 port: 50001,
+                dual_stack: true,
             },
             Announcement {
                 version: Version::V2,
                 port: 50000,
+                dual_stack: true,
             },
         ];
         let handle = std::thread::spawn(move || {
@@ -475,12 +498,31 @@ mod tests {
     }
 
     #[test]
+    fn secondary_address_requires_dual_stack_listener() {
+        let concrete = Settings {
+            announce_ipv6: true,
+            announce_ipv4: true,
+            ..Settings::default()
+        };
+        // Without a dual-stack listener, no secondary address may be advertised
+        // even when both announce families are enabled.
+        assert_eq!(discover_secondary_address(&concrete, false), None);
+        // Sanity: the settings themselves are accepted by the gate.
+        assert!(concrete.announce_ipv4 && concrete.announce_ipv6);
+    }
+
+    #[test]
     fn secondary_address_requires_both_announce_families() {
         let settings = Settings {
             announce_ipv6: false,
             ..Settings::default()
         };
-        assert_eq!(discover_secondary_address(&settings), None);
+        assert_eq!(discover_secondary_address(&settings, true), None);
+        let enabled = Settings {
+            announce_ipv6: true,
+            ..Settings::default()
+        };
+        assert_eq!(discover_secondary_address(&enabled, false), None);
     }
 
     #[test]

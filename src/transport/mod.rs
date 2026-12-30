@@ -1,7 +1,7 @@
 //! Synchronous, batched datagram transport.
 
 use std::io;
-use std::net::{Ipv6Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -216,9 +216,66 @@ impl StopFlag {
 
 pub struct DatagramSocket {
     socket: Socket,
+    dual_stack: bool,
 }
 
 impl DatagramSocket {
+    /// Binds a dual-stack UDP socket, falling back to IPv4-only when IPv6 is unavailable.
+    pub fn bind(port: u16, recv_buffer: Option<usize>, send_buffer: Option<usize>) -> io::Result<Self> {
+        let socket = match Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)) {
+            Ok(socket) => socket,
+            Err(err) if should_fallback_to_ipv4(&err) => {
+                tracing::warn!(
+                    target: "cncnet_tunnel::transport",
+                    error = %err,
+                    "IPv6 is unavailable; falling back to IPv4-only UDP bind"
+                );
+                return Self::bind_ipv4_only_logged(port, recv_buffer, send_buffer);
+            }
+            Err(err) => return Err(err),
+        };
+        // Some kernels report the IPv6 stack at socket creation but reject the
+        // dual-stack toggle or the wildcard bind when IPv6 is disabled.
+        if let Err(err) = socket.set_only_v6(false) {
+            if should_fallback_to_ipv4(&err) {
+                tracing::warn!(
+                    target: "cncnet_tunnel::transport",
+                    error = %err,
+                    "IPv6 dual-stack is unavailable; falling back to IPv4-only UDP bind"
+                );
+                return Self::bind_ipv4_only_logged(port, recv_buffer, send_buffer);
+            }
+            return Err(err);
+        }
+        match Self::configure(socket, true, port, recv_buffer, send_buffer) {
+            Ok(socket) => Ok(socket),
+            Err(err) if should_fallback_to_ipv4(&err) => {
+                tracing::warn!(
+                    target: "cncnet_tunnel::transport",
+                    error = %err,
+                    "IPv6 dual-stack bind failed; falling back to IPv4-only UDP bind"
+                );
+                Self::bind_ipv4_only_logged(port, recv_buffer, send_buffer)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn bind_ipv4_only_logged(
+        port: u16,
+        recv_buffer: Option<usize>,
+        send_buffer: Option<usize>,
+    ) -> io::Result<Self> {
+        Self::bind_ipv4_only(port, recv_buffer, send_buffer).map_err(|v4_err| {
+            tracing::warn!(
+                target: "cncnet_tunnel::transport",
+                error = %v4_err,
+                "IPv4-only UDP bind failed after IPv6 fallback"
+            );
+            v4_err
+        })
+    }
+
     pub fn bind_dual_stack(
         port: u16,
         recv_buffer: Option<usize>,
@@ -226,6 +283,21 @@ impl DatagramSocket {
     ) -> io::Result<Self> {
         let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
         socket.set_only_v6(false)?;
+        Self::configure(socket, true, port, recv_buffer, send_buffer)
+    }
+
+    fn bind_ipv4_only(port: u16, recv_buffer: Option<usize>, send_buffer: Option<usize>) -> io::Result<Self> {
+        let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+        Self::configure(socket, false, port, recv_buffer, send_buffer)
+    }
+
+    fn configure(
+        socket: Socket,
+        dual_stack: bool,
+        port: u16,
+        recv_buffer: Option<usize>,
+        send_buffer: Option<usize>,
+    ) -> io::Result<Self> {
         if let Some(size) = recv_buffer {
             let _ = socket.set_recv_buffer_size(size);
         }
@@ -233,9 +305,17 @@ impl DatagramSocket {
             let _ = socket.set_send_buffer_size(size);
         }
         socket.set_nonblocking(true)?;
-        let addr: SocketAddr = SocketAddr::from((Ipv6Addr::UNSPECIFIED, port));
+        let addr: SocketAddr = if dual_stack {
+            SocketAddr::from((Ipv6Addr::UNSPECIFIED, port))
+        } else {
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, port))
+        };
         socket.bind(&addr.into())?;
-        Ok(Self { socket })
+        Ok(Self { socket, dual_stack })
+    }
+
+    pub fn is_dual_stack(&self) -> bool {
+        self.dual_stack
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -252,10 +332,46 @@ impl DatagramSocket {
 
 pub const IDLE_POLL: Duration = Duration::from_millis(20);
 
+/// Whether a failed IPv6 bind means the IPv6 stack is unavailable, in which
+/// case an IPv4-only socket may still work. Address-in-use and permission
+/// failures are real errors and must not be masked by a fallback.
+pub(crate) fn should_fallback_to_ipv4(err: &io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
+    ) {
+        return false;
+    }
+    if matches!(
+        err.kind(),
+        io::ErrorKind::AddrNotAvailable | io::ErrorKind::Unsupported
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    if let Some(code) = err.raw_os_error()
+        && (code == windows_sys::Win32::Networking::WinSock::WSAEAFNOSUPPORT
+            || code == windows_sys::Win32::Networking::WinSock::WSAEPROTONOSUPPORT
+            || code == windows_sys::Win32::Networking::WinSock::WSAEPFNOSUPPORT
+            || code == windows_sys::Win32::Networking::WinSock::WSAESOCKTNOSUPPORT)
+    {
+        return true;
+    }
+    #[cfg(unix)]
+    if let Some(code) = err.raw_os_error()
+        && (code == libc::EAFNOSUPPORT || code == libc::EPROTONOSUPPORT)
+    {
+        return true;
+    }
+    false
+}
+
 pub trait DatagramIo {
     fn poll(&mut self, timeout: Duration) -> io::Result<()>;
     fn recv_batch(&mut self, rx: &mut RecvBatch) -> io::Result<usize>;
     fn send_batch(&mut self, tx: &mut SendBatch) -> io::Result<usize>;
+    /// Whether the socket accepts IPv4-mapped IPv6 destinations.
+    fn is_dual_stack(&self) -> bool;
 }
 
 #[cfg(target_os = "macos")]
@@ -277,6 +393,10 @@ impl DatagramIo for Backend {
 
     fn send_batch(&mut self, tx: &mut SendBatch) -> io::Result<usize> {
         Backend::send_batch(self, tx)
+    }
+
+    fn is_dual_stack(&self) -> bool {
+        Backend::is_dual_stack(self)
     }
 }
 
@@ -306,5 +426,89 @@ mod tests {
         assert!(!batch.push(&[0u8; 129], target));
         assert!(!batch.is_full());
         assert!(batch.is_empty());
+    }
+
+    #[test]
+    fn only_ipv6_unavailable_errors_trigger_ipv4_fallback() {
+        #[cfg(unix)]
+        {
+            assert!(should_fallback_to_ipv4(&io::Error::from_raw_os_error(
+                libc::EAFNOSUPPORT
+            )));
+            assert!(should_fallback_to_ipv4(&io::Error::from_raw_os_error(
+                libc::EPROTONOSUPPORT
+            )));
+        }
+        assert!(should_fallback_to_ipv4(&io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            "no ipv6",
+        )));
+        assert!(!should_fallback_to_ipv4(&io::Error::new(
+            io::ErrorKind::AddrInUse,
+            "in use",
+        )));
+        assert!(!should_fallback_to_ipv4(&io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "denied",
+        )));
+        assert!(!should_fallback_to_ipv4(&io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "bad",
+        )));
+    }
+
+    #[test]
+    fn ipv4_only_bind_reports_ipv4_family() {
+        let socket = DatagramSocket::bind_ipv4_only(0, None, None).expect("bind ipv4");
+        assert!(!socket.is_dual_stack());
+        assert!(socket.local_addr().expect("addr").is_ipv4());
+    }
+
+    #[test]
+    fn dual_stack_bind_reports_ipv6_family() {
+        let Ok(socket) = DatagramSocket::bind_dual_stack(0, None, None) else {
+            eprintln!("skipping: IPv6 unavailable on this host");
+            return;
+        };
+        assert!(socket.is_dual_stack());
+        assert!(socket.local_addr().expect("addr").is_ipv6());
+    }
+
+    #[test]
+    fn addr_not_available_triggers_fallback() {
+        assert!(should_fallback_to_ipv4(&io::Error::from_raw_os_error(
+            if cfg!(windows) {
+                10049
+            } else {
+                #[cfg(unix)]
+                {
+                    libc::EADDRNOTAVAIL
+                }
+                #[cfg(not(unix))]
+                {
+                    10049
+                }
+            },
+        )));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_ipv6_unavailable_codes_trigger_fallback() {
+        use windows_sys::Win32::Networking::WinSock::{
+            WSAEACCES, WSAEADDRINUSE, WSAEAFNOSUPPORT, WSAEPFNOSUPPORT, WSAEPROTONOSUPPORT,
+            WSAESOCKTNOSUPPORT,
+        };
+        for code in [
+            WSAEAFNOSUPPORT,
+            WSAEPROTONOSUPPORT,
+            WSAEPFNOSUPPORT,
+            WSAESOCKTNOSUPPORT,
+        ] {
+            assert!(should_fallback_to_ipv4(&io::Error::from_raw_os_error(code)));
+        }
+        for code in [WSAEADDRINUSE, WSAEACCES] {
+            assert!(!should_fallback_to_ipv4(&io::Error::from_raw_os_error(code)));
+        }
     }
 }

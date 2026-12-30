@@ -68,6 +68,7 @@ pub struct DataPlaneLoop<E: Engine, IO: DatagramIo> {
     io: IO,
     rx: RecvBatch,
     tx: SendBatch,
+    dual_stack: bool,
 }
 
 impl<E: Engine, IO: DatagramIo> DataPlaneLoop<E, IO> {
@@ -78,12 +79,14 @@ impl<E: Engine, IO: DatagramIo> DataPlaneLoop<E, IO> {
         let mut rx = RecvBatch::new(max_packet_size, BATCH_SIZE);
         let tx = SendBatch::new(max_packet_size, BATCH_SIZE);
         let io = build_io(&mut rx, &tx)?;
+        let dual_stack = io.is_dual_stack();
         Ok(Self {
             engine,
             clock,
             io,
             rx,
             tx,
+            dual_stack,
         })
     }
 
@@ -113,7 +116,7 @@ impl<E: Engine, IO: DatagramIo> DataPlaneLoop<E, IO> {
                 Action::Forward(destination) => (len, destination),
                 Action::Echo(n) => (len.min(n), endpoint),
             };
-            let target_addr = socket_addr(target);
+            let target_addr = socket_addr_for(target, self.dual_stack);
             let payload = &self.rx.slot(index)[..payload_len];
             let is_reply = matches!(action, Action::Echo(_));
             let pushed = if is_reply {
@@ -204,10 +207,21 @@ impl<E: Engine, IO: DatagramIo> DataPlaneLoop<E, IO> {
     }
 }
 
+/// Converts an endpoint into a socket address for a dual-stack socket.
+#[cfg(test)]
 pub fn socket_addr(endpoint: Endpoint) -> SocketAddr {
+    socket_addr_for(endpoint, true)
+}
+
+/// Converts an endpoint into a socket address matching the bound socket family.
+/// IPv4 is mapped to IPv4-mapped IPv6 only for dual-stack sockets; an
+/// IPv4-only socket must receive plain IPv4 targets.
+pub fn socket_addr_for(endpoint: Endpoint, dual_stack: bool) -> SocketAddr {
     match endpoint.ip {
-        std::net::IpAddr::V4(v4) => SocketAddr::new(std::net::IpAddr::V6(v4.to_ipv6_mapped()), endpoint.port),
-        std::net::IpAddr::V6(v6) => SocketAddr::new(std::net::IpAddr::V6(v6), endpoint.port),
+        std::net::IpAddr::V4(v4) if dual_stack => {
+            SocketAddr::new(std::net::IpAddr::V6(v4.to_ipv6_mapped()), endpoint.port)
+        }
+        ip => SocketAddr::new(ip, endpoint.port),
     }
 }
 
@@ -282,6 +296,7 @@ impl ExpirySchedule {
 pub struct Datapath {
     pub stop: StopFlag,
     pub thread: JoinHandle<()>,
+    pub dual_stack: bool,
     control: Sender<Control>,
 }
 
@@ -344,7 +359,12 @@ struct DatapathConfig<'a> {
     expire_interval_secs: u64,
 }
 
-fn spawn_datapath<E, F>(config: DatapathConfig<'_>, engine: E, build_io: F) -> io::Result<Datapath>
+fn spawn_datapath<E, F>(
+    config: DatapathConfig<'_>,
+    engine: E,
+    build_io: F,
+    dual_stack: bool,
+) -> io::Result<Datapath>
 where
     E: Engine + HandlesControl + Send + 'static,
     F: FnOnce(&mut RecvBatch, &SendBatch) -> io::Result<Backend> + Send + 'static,
@@ -409,6 +429,7 @@ where
         Ok(Ok(())) => Ok(Datapath {
             stop: config.stop,
             thread,
+            dual_stack,
             control: control_tx,
         }),
         Ok(Err(err)) => {
@@ -424,12 +445,13 @@ where
 
 pub fn start_v3(settings: &Settings, shared: &Arc<Shared>) -> io::Result<Datapath> {
     let clock = Clock::new();
-    let socket = DatagramSocket::bind_dual_stack(
+    let socket = DatagramSocket::bind(
         settings.tunnel_v3_port,
         default_recv_buffer(settings),
         default_send_buffer(settings),
     )?;
     let port = socket.local_addr()?.port();
+    let dual_stack = socket.is_dual_stack();
     let engine = V3Engine::new(settings, shared.maintenance_v3.clone(), clock.now_secs());
     let datapath = spawn_datapath(
         DatapathConfig {
@@ -442,19 +464,25 @@ pub fn start_v3(settings: &Settings, shared: &Arc<Shared>) -> io::Result<Datapat
         },
         engine,
         move |rx, tx| Backend::new(socket, rx, tx),
+        dual_stack,
     )?;
-    tracing::info!(target: "cncnet_tunnel::server", "V3 Tunnel UDP server started on port {port}.");
+    tracing::info!(
+        target: "cncnet_tunnel::server",
+        "V3 Tunnel UDP server started on port {port} ({}).",
+        if dual_stack { "dual-stack" } else { "IPv4-only" }
+    );
     Ok(datapath)
 }
 
 pub fn start_v2(settings: &Settings, shared: &Arc<Shared>) -> io::Result<Datapath> {
     let clock = Clock::new();
-    let socket = DatagramSocket::bind_dual_stack(
+    let socket = DatagramSocket::bind(
         settings.tunnel_v2_port,
         default_recv_buffer(settings),
         default_send_buffer(settings),
     )?;
     let port = socket.local_addr()?.port();
+    let dual_stack = socket.is_dual_stack();
     let engine = V2Engine::new(settings, shared.maintenance_v2.clone(), clock);
     let datapath = spawn_datapath(
         DatapathConfig {
@@ -467,8 +495,13 @@ pub fn start_v2(settings: &Settings, shared: &Arc<Shared>) -> io::Result<Datapat
         },
         engine,
         move |rx, tx| Backend::new(socket, rx, tx),
+        dual_stack,
     )?;
-    tracing::info!(target: "cncnet_tunnel::server", "V2 Tunnel UDP server started on port {port}.");
+    tracing::info!(
+        target: "cncnet_tunnel::server",
+        "V2 Tunnel UDP server started on port {port} ({}).",
+        if dual_stack { "dual-stack" } else { "IPv4-only" }
+    );
     Ok(datapath)
 }
 
@@ -581,16 +614,18 @@ fn run_services(
     }
 
     let mut announcements = Vec::new();
-    if guard.v3.is_some() {
+    if let Some(path) = guard.v3.as_ref() {
         announcements.push(heartbeat::Announcement {
             version: heartbeat::Version::V3,
             port: settings.tunnel_v3_port,
+            dual_stack: path.dual_stack,
         });
     }
-    if guard.v2.is_some() {
+    if let Some(path) = guard.v2.as_ref() {
         announcements.push(heartbeat::Announcement {
             version: heartbeat::Version::V2,
             port: settings.tunnel_v2_port,
+            dual_stack: path.dual_stack,
         });
     }
     if settings.master_announce && !announcements.is_empty() {
@@ -614,7 +649,16 @@ fn run_services(
         let handle_announcements = announcements.clone();
         let handle = thread::Builder::new()
             .name("cncnet-heartbeat".to_string())
-            .spawn(move || heartbeat::run(hb_settings, &handle_announcements, announcer, sample, hb_shutdown))
+            .spawn(move || {
+                heartbeat::run_with_family(
+                    hb_settings,
+                    &handle_announcements,
+                    announcer,
+                    sample,
+                    hb_shutdown,
+                    true,
+                )
+            })
             .map_err(|e| format!("failed to start heartbeat thread: {e}"))?;
         guard.heartbeat = Some(handle);
     }
@@ -711,6 +755,13 @@ pub struct DatapathHandle {
     control: Sender<Control>,
 }
 
+impl DatapathHandle {
+    #[cfg(test)]
+    pub fn from_sender(control: Sender<Control>) -> Self {
+        Self { control }
+    }
+}
+
 impl Datapath {
     pub fn handle(&self) -> DatapathHandle {
         DatapathHandle {
@@ -759,18 +810,44 @@ mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, UdpSocket};
 
     #[test]
+    fn socket_addr_for_maps_ipv4_only_when_dual_stack() {
+        let v4: Endpoint = Endpoint::new("198.51.100.10".parse().unwrap(), 40000);
+        let v6: Endpoint = Endpoint::new("2001:db8::1".parse().unwrap(), 40000);
+        assert_eq!(
+            socket_addr_for(v4, false),
+            "198.51.100.10:40000".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            socket_addr_for(v4, true),
+            "[::ffff:198.51.100.10]:40000".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            socket_addr_for(v6, false),
+            "[2001:db8::1]:40000".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            socket_addr_for(v6, true),
+            "[2001:db8::1]:40000".parse::<SocketAddr>().unwrap()
+        );
+    }
+
+    #[test]
     fn http_start_failure_returns_error_and_releases_started_tunnels() {
         let occupied_v4 = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).expect("occupy tcp port");
         let port = occupied_v4.local_addr().expect("addr").port();
         #[cfg(not(windows))]
-        let _occupied_v6 = {
-            let listener = TcpListener::bind((Ipv6Addr::UNSPECIFIED, 0)).expect("occupy tcp v6 port");
-            if listener.local_addr().expect("addr").port() == port {
-                listener
-            } else {
-                TcpListener::bind((Ipv6Addr::UNSPECIFIED, port)).unwrap_or(listener)
-            }
-        };
+        let _occupied_v6 = TcpListener::bind((Ipv6Addr::UNSPECIFIED, 0))
+            .ok()
+            .map(|listener| {
+                if listener.local_addr().expect("addr").port() == port {
+                    listener
+                } else {
+                    match TcpListener::bind((Ipv6Addr::UNSPECIFIED, port)) {
+                        Ok(bound) => bound,
+                        Err(_) => listener,
+                    }
+                }
+            });
         let settings = Settings {
             name: "startup-failure".to_string(),
             tunnel_v3_port: 0,
@@ -791,6 +868,6 @@ mod tests {
             .expect("startup failure must not hang");
         assert!(result.is_err(), "HTTP bind failure must return an error");
         handle.join().expect("server thread");
-        UdpSocket::bind((Ipv6Addr::UNSPECIFIED, port)).expect("V2 UDP port released");
+        UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).expect("V2 UDP port released");
     }
 }

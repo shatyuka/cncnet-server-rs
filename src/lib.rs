@@ -41,12 +41,19 @@ mod in_memory_backend {
         pub fail_next_send: bool,
         pub fail_sends_after_bytes: Option<usize>,
         pub send_calls: usize,
+        pub ipv4_only: bool,
     }
 
     #[derive(Clone, Default)]
     pub struct FakeIo(pub Rc<RefCell<Wire>>);
 
     impl FakeIo {
+        pub fn ipv4_only() -> Self {
+            let io = Self::default();
+            io.0.borrow_mut().ipv4_only = true;
+            io
+        }
+
         pub fn new() -> Self {
             Self::default()
         }
@@ -90,6 +97,10 @@ mod in_memory_backend {
             } else {
                 Ok(count)
             }
+        }
+
+        fn is_dual_stack(&self) -> bool {
+            !self.0.borrow().ipv4_only
         }
 
         fn send_batch(&mut self, tx: &mut SendBatch) -> io::Result<usize> {
@@ -186,6 +197,10 @@ mod data_plane_tests {
 
     fn mapped(s: &str) -> SocketAddr {
         crate::server::socket_addr(crate::protocol::Endpoint::from_socket_addr(addr(s)))
+    }
+
+    fn plain(s: &str) -> SocketAddr {
+        addr(s)
     }
 
     fn v3(sender: u32, receiver: u32, payload: &[u8]) -> Vec<u8> {
@@ -583,6 +598,51 @@ mod data_plane_tests {
         assert_eq!(stats.sent, 0);
         assert_eq!(stats.dropped_forward, 1);
         assert_eq!(stats.dropped_reply, 1);
+    }
+
+    #[test]
+    fn ipv4_only_loop_targets_plain_ipv4_and_keeps_relay_working() {
+        let io = FakeIo::ipv4_only();
+        let mut plane = v3_loop(io.clone());
+        feed(&mut plane, &io, A, &v3(1, 2, b"early"));
+        feed(&mut plane, &io, B, &v3(2, 1, b"from-b"));
+        assert_eq!(
+            io.take_outbound(),
+            vec![(plain(A), v3(2, 1, b"from-b"))],
+            "plain v4 target"
+        );
+        feed(&mut plane, &io, A, &v3(1, 2, b"from-a"));
+        assert_eq!(io.take_outbound(), vec![(plain(B), v3(1, 2, b"from-a"))]);
+        // Ping replies also use the plain IPv4 target on an IPv4-only socket.
+        let mut ping = [0u8; 50];
+        for (i, byte) in ping.iter_mut().enumerate().skip(8) {
+            *byte = i as u8;
+        }
+        let stats = feed(&mut plane, &io, A, &ping);
+        assert_eq!(stats.replied, 1);
+        assert_eq!(io.take_outbound(), vec![(plain(A), ping[..12].to_vec())]);
+    }
+
+    #[test]
+    fn ipv4_only_v2_loop_uses_plain_ipv4_targets() {
+        let io = FakeIo::ipv4_only();
+        let mut plane = v2_loop(io.clone());
+        let Reservation::Granted(ids) = plane.engine_mut().reserve(2) else {
+            panic!("expected two ids");
+        };
+        let (first, second) = (ids[0] as u16, ids[1] as u16);
+        feed(&mut plane, &io, A, &v2(first, second, b"a-hello"));
+        feed(&mut plane, &io, B, &v2(second, first, b"b-hello"));
+        assert_eq!(
+            io.take_outbound(),
+            vec![(plain(A), v2(second, first, b"b-hello"))]
+        );
+        feed(&mut plane, &io, A, &v2(first, second, b"a-again"));
+        assert_eq!(
+            io.take_outbound(),
+            vec![(plain(B), v2(first, second, b"a-again"))]
+        );
+        assert!(plain(A).is_ipv4());
     }
 
     #[test]

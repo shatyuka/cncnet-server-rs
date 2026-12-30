@@ -150,6 +150,10 @@ impl Backend {
         Ok(n)
     }
 
+    pub fn is_dual_stack(&self) -> bool {
+        self._socket.is_dual_stack()
+    }
+
     pub fn send_batch(&mut self, tx: &mut SendBatch) -> io::Result<usize> {
         let count = tx.len();
         if count == 0 {
@@ -230,7 +234,10 @@ mod tests {
 
     #[test]
     fn loopback_batch_roundtrip_ipv4_and_ipv6() {
-        let socket = DatagramSocket::bind_dual_stack(0, None, None).unwrap();
+        let Ok(socket) = DatagramSocket::bind_dual_stack(0, None, None) else {
+            eprintln!("skipping: IPv6 unavailable on this host");
+            return;
+        };
         let port = socket.local_addr().unwrap().port();
         let mut rx = RecvBatch::new(2048, 8);
         let tx = SendBatch::new(2048, 8);
@@ -249,7 +256,10 @@ mod tests {
         );
         assert_eq!(&rx.slot(0)[..rx.slot_len(0)], b"hello-v4");
 
-        let v6 = UdpSocket::bind("[::1]:0").unwrap();
+        let Ok(v6) = UdpSocket::bind("[::1]:0") else {
+            eprintln!("skipping IPv6 loopback: IPv6 unavailable on this host");
+            return;
+        };
         v6.send_to(b"hello-v6", ("::1", port)).unwrap();
         io.poll(std::time::Duration::from_millis(200)).unwrap();
         let n = io.recv_batch(&mut rx).unwrap();

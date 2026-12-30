@@ -294,6 +294,7 @@ fn peer_ip(addr: SocketAddr) -> IpAddr {
 
 /// Bound HTTP control server running on its own thread.
 pub struct HttpServer {
+    pub dual_stack: bool,
     stop: crate::transport::StopFlag,
     thread: std::thread::JoinHandle<()>,
 }
@@ -309,11 +310,103 @@ impl HttpServer {
     }
 }
 
-/// Binds a dual-stack TCP listener on `port` and serves V2 control routes.
+/// Binds a dual-stack TCP listener on `port`, falling back to IPv4-only when
+/// IPv6 is unavailable, and serves V2 control routes.
 pub fn start(context: ControlContext) -> io::Result<HttpServer> {
-    let port = context.settings.tunnel_v2_port;
+    bind_and_serve(context, None, false)
+}
+
+/// Opens the control-plane listener. `force_ipv4` exists so tests can exercise
+/// the degraded IPv4-only path on hosts that do have IPv6.
+fn open_listener(port: u16, force_ipv4: bool) -> io::Result<(Socket, bool)> {
+    if force_ipv4 {
+        return bind_tcp_ipv4_only(port).map(|socket| (socket, false));
+    }
+    match bind_tcp_dual_stack(port) {
+        Ok(socket) => Ok((socket, true)),
+        Err(err) if crate::transport::should_fallback_to_ipv4(&err) => {
+            tracing::warn!(
+                target: "cncnet_tunnel::runtime",
+                error = %err,
+                "IPv6 dual-stack TCP bind failed; falling back to IPv4-only"
+            );
+            let socket = bind_tcp_ipv4_only(port).map_err(|v4_err| {
+                tracing::warn!(
+                    target: "cncnet_tunnel::runtime",
+                    error = %v4_err,
+                    "IPv4-only TCP bind failed after IPv6 fallback"
+                );
+                v4_err
+            })?;
+            Ok((socket, false))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Binds the V2 HTTP listener and serves control routes.
+fn bind_and_serve(
+    mut context: ControlContext,
+    port_override: Option<u16>,
+    force_ipv4: bool,
+) -> io::Result<HttpServer> {
+    let port = port_override.unwrap_or(context.settings.tunnel_v2_port);
+    let (socket, dual_stack) = open_listener(port, force_ipv4)?;
+    let family = if dual_stack { "dual-stack" } else { "IPv4-only" };
+    let std_listener: std::net::TcpListener = socket.into();
+    let bound_port = std_listener.local_addr().map(|addr| addr.port()).unwrap_or(port);
+    context.settings.tunnel_v2_port = bound_port;
+    let stop = crate::transport::StopFlag::new();
+    let thread_stop = stop.clone();
+    let thread = std::thread::Builder::new()
+        .name("cncnet-v2-http".to_string())
+        .spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(err) => {
+                    tracing::error!(target: "cncnet_tunnel::runtime", error = %err, "failed to start HTTP runtime");
+                    return;
+                }
+            };
+            runtime.block_on(serve(std_listener, context, thread_stop));
+        })?;
+    tracing::info!(
+        target: "cncnet_tunnel::server",
+        "V2 Tunnel http server started on port {bound_port} ({family})."
+    );
+    Ok(HttpServer {
+        dual_stack,
+        stop,
+        thread,
+    })
+}
+
+fn bind_tcp_dual_stack(port: u16) -> io::Result<Socket> {
     let socket = Socket::new(Domain::IPV6, Type::STREAM, Some(socket2::Protocol::TCP))?;
     socket.set_only_v6(false)?;
+    configure_tcp_socket(&socket)?;
+    let bind_addr: SocketAddr = (std::net::Ipv6Addr::UNSPECIFIED, port).into();
+    socket.bind(&bind_addr.into())?;
+    socket.listen(1024)?;
+    socket.set_nonblocking(true)?;
+    Ok(socket)
+}
+
+/// Binds an IPv4-only TCP listener.
+pub(crate) fn bind_tcp_ipv4_only(port: u16) -> io::Result<Socket> {
+    let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(socket2::Protocol::TCP))?;
+    configure_tcp_socket(&socket)?;
+    let bind_addr: SocketAddr = (std::net::Ipv4Addr::UNSPECIFIED, port).into();
+    socket.bind(&bind_addr.into())?;
+    socket.listen(1024)?;
+    socket.set_nonblocking(true)?;
+    Ok(socket)
+}
+
+fn configure_tcp_socket(socket: &Socket) -> io::Result<()> {
     #[cfg(not(windows))]
     socket.set_reuse_address(true)?;
     #[cfg(windows)]
@@ -333,31 +426,7 @@ pub fn start(context: ControlContext) -> io::Result<HttpServer> {
             return Err(io::Error::last_os_error());
         }
     }
-    let bind_addr: SocketAddr = (std::net::Ipv6Addr::UNSPECIFIED, port).into();
-    socket.bind(&bind_addr.into())?;
-    socket.listen(1024)?;
-    socket.set_nonblocking(true)?;
-    let std_listener: std::net::TcpListener = socket.into();
-    let bound_port = std_listener.local_addr().map(|addr| addr.port()).unwrap_or(port);
-    let stop = crate::transport::StopFlag::new();
-    let thread_stop = stop.clone();
-    let thread = std::thread::Builder::new()
-        .name("cncnet-v2-http".to_string())
-        .spawn(move || {
-            let runtime = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(runtime) => runtime,
-                Err(err) => {
-                    tracing::error!(target: "cncnet_tunnel::runtime", error = %err, "failed to start HTTP runtime");
-                    return;
-                }
-            };
-            runtime.block_on(serve(std_listener, context, thread_stop));
-        })?;
-    tracing::info!(target: "cncnet_tunnel::server", "V2 Tunnel http server started on port {bound_port}.");
-    Ok(HttpServer { stop, thread })
+    Ok(())
 }
 
 /// Runs the accept loop until `stop` is flagged, then asks in-flight
@@ -578,6 +647,58 @@ mod tests {
             result.is_ok(),
             "server returned error on clean shutdown: {result:?}"
         );
+    }
+
+    #[test]
+    fn ipv4_only_listener_binds_ipv4_wildcard() {
+        let socket = bind_tcp_ipv4_only(0).expect("bind ipv4 tcp");
+        let addr = socket
+            .local_addr()
+            .ok()
+            .and_then(|a| a.as_socket())
+            .expect("addr");
+        assert!(addr.is_ipv4(), "expected IPv4 listener, got {addr}");
+        assert_ne!(addr.port(), 0);
+        // IPv4 loopback must be reachable through the bound listener.
+        std::net::TcpStream::connect(("127.0.0.1", addr.port())).expect("connect IPv4 listener");
+    }
+
+    #[test]
+    fn bind_and_serve_forced_ipv4_marks_server_ipv4_only() {
+        let settings = Settings {
+            name: "http-ipv4-forced".to_string(),
+            tunnel_v2_port: 0,
+            master_announce: false,
+            peer_to_peer: false,
+            announce_ipv4: false,
+            announce_ipv6: false,
+            ..Settings::default()
+        };
+        let (control_tx, _control_rx) = std::sync::mpsc::channel();
+        let context = ControlContext {
+            settings,
+            maintenance: crate::engine::MaintenanceFlag::new(),
+            datapath: crate::server::DatapathHandle::from_sender(control_tx),
+            limiter: RequestLimiter::new(8, 60),
+        };
+        let server = match bind_and_serve(context, Some(0), true) {
+            Ok(server) => server,
+            Err(err) => panic!("forced IPv4-only HTTP bind failed: {err}"),
+        };
+        assert!(!server.dual_stack);
+        server.stop_and_join();
+    }
+
+    #[test]
+    fn open_listener_forced_ipv4_reports_ipv4_only() {
+        let (socket, dual_stack) = open_listener(0, true).expect("open listener");
+        assert!(!dual_stack);
+        let addr = socket
+            .local_addr()
+            .ok()
+            .and_then(|a| a.as_socket())
+            .expect("addr");
+        assert!(addr.is_ipv4());
     }
 
     #[test]

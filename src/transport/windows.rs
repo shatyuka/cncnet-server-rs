@@ -59,6 +59,10 @@ impl Backend {
         Ok(received)
     }
 
+    pub fn is_dual_stack(&self) -> bool {
+        self.socket.is_dual_stack()
+    }
+
     pub fn send_batch(&mut self, tx: &mut SendBatch) -> io::Result<usize> {
         let mut sent = 0usize;
         for i in 0..tx.len() {
