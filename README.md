@@ -38,8 +38,8 @@ cncnet-tunnel --name "My Server"
     --announce-ipv4, --ipv4 [BOOL]     Announce IPv4 (default true)
     --announce-ipv6, --ipv6 [BOOL]     Announce IPv6 (default false)
     --max-packet-size <BYTES>          Max UDP payload (default 2048)
-    --max-pings-global <N>             Global ping source limit (default 1024)
-    --max-pings-per-ip <N>             Per-endpoint ping limit (default 20)
+    --max-pings-global <N>             Global ping replies per 60 seconds, refilled continuously (default 1024)
+    --max-pings-per-ip <N>             Ping replies per IP per 60-second window (default 20)
     --master-announce-interval <SECS>  Heartbeat/cleanup interval (default 60)
 -t, --client-timeout <SECS>            Client timeout (default 60)
 -h, --help                             Print help

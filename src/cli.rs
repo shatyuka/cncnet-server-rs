@@ -167,11 +167,11 @@ struct Cli {
     )]
     max_packet_size: u64,
 
-    /// Maximum accepted ping requests globally
+    /// Global ping reply budget per 60 seconds (continuously refilled)
     #[arg(long, value_name = "N", default_value_t = DEFAULT_MAX_PINGS_GLOBAL)]
     max_pings_global: u16,
 
-    /// Maximum accepted ping requests per IP
+    /// Ping requests answered per IP in a 60-second window
     #[arg(long, value_name = "N", default_value_t = DEFAULT_MAX_PINGS_PER_IP)]
     max_pings_per_ip: u16,
 

@@ -25,7 +25,7 @@ pub trait Engine {
     /// Number of registered clients.
     fn client_count(&self) -> usize;
 
-    /// Expires inactive sessions and resets per-cycle rate limits.
+    /// Expires inactive sessions and rotates fixed-window rate limits.
     fn expire(&mut self, now_secs: u64) -> usize;
 }
 

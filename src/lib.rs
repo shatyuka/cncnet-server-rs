@@ -401,6 +401,102 @@ mod data_plane_tests {
     }
 
     #[test]
+    fn v3_quota_counts_sessions_per_ip_across_ports() {
+        use crate::engine::{Action, Engine, MaintenanceFlag};
+        use crate::protocol::Endpoint;
+
+        let settings = Settings {
+            max_clients: 10,
+            ip_limit: 1,
+            client_timeout: 60,
+            ..super::in_memory_backend::v3_settings()
+        };
+        let mut engine = crate::engine::v3::V3Engine::new(&settings, MaintenanceFlag::new(), 1_000);
+        let a1 = Endpoint::new("198.51.100.10".parse().unwrap(), 40000);
+        let a2 = Endpoint::new("198.51.100.10".parse().unwrap(), 40001);
+        let a3 = Endpoint::new("198.51.100.10".parse().unwrap(), 40002);
+        let b = Endpoint::new("203.0.113.20".parse().unwrap(), 41000);
+
+        assert!(matches!(
+            engine.handle(&v3(1, 2, b"a-one"), a1, 1_000),
+            Action::None
+        ));
+        assert!(matches!(
+            engine.handle(&v3(2, 1, b"b-one"), b, 1_000),
+            Action::Forward(_)
+        ));
+        assert_eq!(engine.client_count(), 2);
+
+        // Same IP, new source port and new ID is still over ip_limit=1 from that IP.
+        assert!(matches!(
+            engine.handle(&v3(3, 2, b"a-two"), a2, 1_000),
+            Action::None
+        ));
+        assert_eq!(engine.client_count(), 2);
+
+        // Same IP, new source port for an active ID is not a rebind either.
+        assert!(matches!(
+            engine.handle(&v3(1, 2, b"a-rebind-active"), a2, 1_000),
+            Action::None
+        ));
+        assert_eq!(engine.client_count(), 2);
+
+        // After timeout, port-only rebind is admitted and does not consume another IP slot.
+        assert!(matches!(
+            engine.handle(&v3(1, 2, b"a-rebind-after-timeout"), a2, 1_060),
+            Action::Forward(_)
+        ));
+        assert!(matches!(
+            engine.handle(&v3(3, 2, b"a-after-timeout"), a3, 1_060),
+            Action::None
+        ));
+        assert_eq!(engine.client_count(), 2);
+
+        // After timeout, a fresh ID from the already-capped IP still cannot register.
+        assert!(matches!(
+            engine.handle(&v3(4, 2, b"a-fresh-after-timeout"), a3, 1_060),
+            Action::None
+        ));
+        assert_eq!(engine.client_count(), 2);
+
+        // A different IP is unaffected by the capped IP and can register.
+        assert!(matches!(
+            engine.handle(
+                &v3(4, 2, b"c-fresh"),
+                Endpoint::new("192.0.2.30".parse().unwrap(), 42000),
+                1_060
+            ),
+            Action::Forward(_)
+        ));
+        assert_eq!(engine.client_count(), 3);
+    }
+
+    #[test]
+    fn v3_expiry_releases_per_ip_quota() {
+        use crate::engine::{Action, Engine, MaintenanceFlag};
+        use crate::protocol::Endpoint;
+
+        let settings = Settings {
+            max_clients: 10,
+            ip_limit: 1,
+            client_timeout: 30,
+            ..super::in_memory_backend::v3_settings()
+        };
+        let mut engine = crate::engine::v3::V3Engine::new(&settings, MaintenanceFlag::new(), 0);
+        let a1 = Endpoint::new("198.51.100.10".parse().unwrap(), 40000);
+        let a2 = Endpoint::new("198.51.100.10".parse().unwrap(), 40001);
+        assert!(matches!(engine.handle(&v3(1, 2, b"a"), a1, 0), Action::None));
+        assert_eq!(engine.client_count(), 1);
+        // Another source port from the same IP is denied until the first session expires.
+        assert!(matches!(engine.handle(&v3(2, 1, b"b"), a2, 10), Action::None));
+        assert_eq!(engine.client_count(), 1);
+        assert_eq!(engine.expire(30), 0);
+        // After expiry, a fresh ID from the same IP on a new port fits the freed quota.
+        assert!(matches!(engine.handle(&v3(2, 0, b"b"), a2, 30), Action::None));
+        assert_eq!(engine.client_count(), 1);
+    }
+
+    #[test]
     fn v2_lobby_reservation_and_relay_end_to_end() {
         let io = FakeIo::new();
         let mut plane = v2_loop(io.clone());
@@ -488,7 +584,21 @@ mod data_plane_tests {
             assert_eq!(feed(&mut plane, &io, A, &ping).replied, 1);
         }
         assert_eq!(feed(&mut plane, &io, A, &ping).replied, 0);
-        assert_eq!(feed(&mut plane, &io, "198.51.100.10:40001", &ping).replied, 1);
+        assert_eq!(feed(&mut plane, &io, "198.51.100.10:40001", &ping).replied, 0);
+        assert_eq!(feed(&mut plane, &io, "203.0.113.20:40001", &ping).replied, 1);
+    }
+
+    #[test]
+    fn v3_ping_quota_is_shared_by_source_port() {
+        let io = FakeIo::new();
+        let mut plane = v3_loop(io.clone());
+        let ping = [0u8; 50];
+        for i in 0..20 {
+            let source = format!("198.51.100.10:{}", 41000 + i);
+            assert_eq!(feed(&mut plane, &io, &source, &ping).replied, 1);
+        }
+        assert_eq!(feed(&mut plane, &io, "198.51.100.10:42000", &ping).replied, 0);
+        assert_eq!(feed(&mut plane, &io, "203.0.113.20:42000", &ping).replied, 1);
     }
 
     #[test]

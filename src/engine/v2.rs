@@ -76,7 +76,7 @@ impl Engine for V2Engine {
 
         if header.sender_id == 0 && header.receiver_id == 0 {
             if PingState::matches(buf, 0, 0) {
-                if let Some(len) = self.pings.try_accept(from.ip, from.port) {
+                if let Some(len) = self.pings.try_accept(from.ip, now_secs) {
                     return Action::Echo(len);
                 }
                 tracing::warn!(target: "cncnet_tunnel::server", "Ping limit reached.");
@@ -116,7 +116,7 @@ impl Engine for V2Engine {
         let timeout = self.client_timeout_secs;
         self.slots
             .retain(|_, slot| now_secs.saturating_sub(slot.last_seen_secs) < timeout);
-        self.pings.reset();
+        self.pings.rotate(now_secs);
         self.slots.len()
     }
 }

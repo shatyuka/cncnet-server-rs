@@ -1,37 +1,32 @@
-//! Tunnel-port echo service.
+//! Tunnel-port echo rate limiting.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 
 use crate::config::{PING_REQUEST_LEN, PING_RESPONSE_LEN, Settings};
+use crate::protocol::normalize_ip;
+
+pub const PING_WINDOW_SECS: u64 = 60;
 
 pub struct PingState {
-    /// Requests answered per source endpoint in the current cycle.
-    per_source: HashMap<SourceKey, u32>,
-    max_global_sources: usize,
-    max_per_source: u32,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct SourceKey {
-    addr: SocketAddr,
-}
-
-impl SourceKey {
-    #[inline]
-    fn from_endpoint(ip: IpAddr, port: u16) -> Self {
-        Self {
-            addr: SocketAddr::new(ip, port),
-        }
-    }
+    /// Requests answered per IP in the current fixed window.
+    per_ip: HashMap<IpAddr, u32>,
+    window_start_secs: Option<u64>,
+    max_per_ip: u32,
+    max_global: u64,
+    budget_units: Option<u64>,
+    last_refill_secs: u64,
 }
 
 impl PingState {
     pub fn new(settings: &Settings) -> Self {
         Self {
-            per_source: HashMap::with_capacity(64),
-            max_global_sources: settings.max_pings_global as usize,
-            max_per_source: settings.max_pings_per_ip as u32,
+            per_ip: HashMap::with_capacity(64),
+            window_start_secs: None,
+            max_per_ip: settings.max_pings_per_ip as u32,
+            max_global: settings.max_pings_global as u64,
+            budget_units: None,
+            last_refill_secs: 0,
         }
     }
 
@@ -40,39 +35,70 @@ impl PingState {
         sender_id == 0 && receiver_id == 0 && buf.len() == PING_REQUEST_LEN
     }
 
-    /// Returns the reply length when `ip:port` is within both limits.
+    /// Returns the reply length when `ip` is within the per-IP window and
+    /// the global reply budget.
     #[inline]
-    pub fn try_accept(&mut self, ip: IpAddr, port: u16) -> Option<usize> {
-        if self.max_per_source == 0 || self.max_global_sources == 0 {
+    pub fn try_accept(&mut self, ip: IpAddr, now_secs: u64) -> Option<usize> {
+        if self.max_per_ip == 0 || self.max_global == 0 {
             return None;
         }
-        let key = SourceKey::from_endpoint(ip, port);
-        if let Some(count) = self.per_source.get_mut(&key) {
-            if *count >= self.max_per_source {
-                return None;
-            }
-            *count += 1;
-        } else {
-            if self.per_source.len() >= self.max_global_sources {
-                return None;
-            }
-            self.per_source.insert(key, 1);
+
+        self.rotate(now_secs);
+        self.refill_budget(now_secs);
+
+        let ip = normalize_ip(ip);
+        let answered = self.per_ip.get(&ip).copied().unwrap_or(0);
+        if answered >= self.max_per_ip {
+            return None;
         }
+
+        let budget = self.budget_units?;
+        if budget < PING_WINDOW_SECS {
+            return None;
+        }
+
+        self.budget_units = Some(budget - PING_WINDOW_SECS);
+        self.per_ip.insert(ip, answered + 1);
         Some(PING_RESPONSE_LEN)
     }
 
-    pub fn reset(&mut self) {
-        self.per_source.clear();
+    /// Starts a new per-IP window when the current one has elapsed. The
+    /// global reply budget keeps its own refill timeline.
+    pub fn rotate(&mut self, now_secs: u64) {
+        let Some(window_start_secs) = self.window_start_secs else {
+            self.window_start_secs = Some(now_secs);
+            return;
+        };
+        if now_secs.saturating_sub(window_start_secs) >= PING_WINDOW_SECS {
+            self.per_ip.clear();
+            self.window_start_secs = Some(now_secs);
+        }
+    }
+
+    fn refill_budget(&mut self, now_secs: u64) {
+        let cap = self.max_global.saturating_mul(PING_WINDOW_SECS);
+        match self.budget_units {
+            None => {
+                self.budget_units = Some(cap);
+                self.last_refill_secs = now_secs;
+            }
+            Some(units) => {
+                let elapsed = now_secs.saturating_sub(self.last_refill_secs);
+                let refilled = units.saturating_add(elapsed.saturating_mul(self.max_global));
+                self.budget_units = Some(refilled.min(cap));
+                self.last_refill_secs = now_secs;
+            }
+        }
     }
 
     #[cfg(test)]
     pub fn global_count(&self) -> u32 {
-        self.per_source.values().sum()
+        self.per_ip.values().sum()
     }
 
     #[cfg(test)]
-    pub fn source_count(&self) -> usize {
-        self.per_source.len()
+    pub fn ip_count(&self) -> usize {
+        self.per_ip.len()
     }
 }
 
@@ -98,22 +124,80 @@ mod tests {
     }
 
     #[test]
-    fn per_source_and_global_limits() {
+    fn per_ip_quota_is_shared_across_source_ports() {
         let ip: IpAddr = "8.8.8.8".parse().unwrap();
-        let mut state = PingState::new(&settings(2, 2));
+        let mut state = PingState::new(&settings(10, 2));
         assert_eq!(state.try_accept(ip, 1000), Some(12));
         assert_eq!(state.try_accept(ip, 1000), Some(12));
         assert_eq!(state.try_accept(ip, 1000), None);
-        assert_eq!(state.try_accept(ip, 1001), Some(12));
-        assert_eq!(state.try_accept(ip, 1001), Some(12));
         assert_eq!(state.try_accept(ip, 1001), None);
-        // Global cap rejects new sources while existing ones keep their quota.
-        assert_eq!(state.try_accept(ip, 1002), None);
-        assert_eq!(state.try_accept(ip, 1000), None);
-        assert_eq!(state.source_count(), 2);
-        state.reset();
-        assert_eq!(state.source_count(), 0);
-        assert_eq!(state.try_accept(ip, 1002), Some(12));
+        assert_eq!(state.global_count(), 2);
+        assert_eq!(state.ip_count(), 1);
+    }
+
+    #[test]
+    fn mapped_ipv4_shares_quota_with_ipv4() {
+        let v4: IpAddr = "8.8.8.8".parse().unwrap();
+        let mapped: IpAddr = "::ffff:8.8.8.8".parse().unwrap();
+        let mut state = PingState::new(&settings(10, 1));
+        assert_eq!(state.try_accept(v4, 0), Some(12));
+        assert_eq!(state.try_accept(mapped, 1), None);
+        assert_eq!(state.ip_count(), 1);
+    }
+
+    #[test]
+    fn fixed_window_resets_per_ip_quotas() {
+        let ip: IpAddr = "8.8.8.8".parse().unwrap();
+        let mut state = PingState::new(&settings(10, 2));
+        assert_eq!(state.try_accept(ip, 1_000), Some(12));
+        assert_eq!(state.try_accept(ip, 1_000), Some(12));
+        assert_eq!(state.try_accept(ip, 1_059), None);
+        assert_eq!(state.try_accept(ip, 1_060), Some(12));
+        assert_eq!(state.ip_count(), 1);
+    }
+
+    #[test]
+    fn global_budget_refills_continuously_up_to_its_cap() {
+        let ip: IpAddr = "8.8.8.8".parse().unwrap();
+        let other: IpAddr = "1.1.1.1".parse().unwrap();
+        let mut state = PingState::new(&settings(2, 5));
+        assert_eq!(state.try_accept(ip, 0), Some(12));
+        assert_eq!(state.try_accept(ip, 0), Some(12));
+        assert_eq!(state.try_accept(other, 30), Some(12));
+        assert_eq!(state.try_accept(other, 30), None);
+        assert_eq!(state.try_accept(other, 59), None);
+        assert_eq!(state.try_accept(other, 60), Some(12));
+        assert_eq!(state.try_accept(other, 120), Some(12));
+        assert_eq!(state.try_accept(other, 121), Some(12));
+    }
+
+    #[test]
+    fn over_limit_ip_does_not_spend_global_budget() {
+        let noisy: IpAddr = "10.0.0.1".parse().unwrap();
+        let other: IpAddr = "10.0.0.2".parse().unwrap();
+        let mut state = PingState::new(&settings(3, 1));
+        assert_eq!(state.try_accept(noisy, 0), Some(12));
+        for _ in 0..100 {
+            assert_eq!(state.try_accept(noisy, 0), None);
+        }
+        assert_eq!(state.try_accept(other, 0), Some(12));
+        assert_eq!(state.try_accept(other, 0), None);
+        assert_eq!(state.try_accept(noisy, 60), Some(12));
+    }
+
+    #[test]
+    fn global_budget_survives_per_ip_window_reset() {
+        let ip: IpAddr = "8.8.8.8".parse().unwrap();
+        let other: IpAddr = "1.1.1.1".parse().unwrap();
+        let mut state = PingState::new(&settings(1, 1));
+        assert_eq!(state.try_accept(ip, 0), Some(12));
+        assert_eq!(state.try_accept(ip, 30), None);
+        // At 60 seconds the per-IP window rotates independently of the global budget.
+        assert_eq!(state.try_accept(ip, 60), Some(12));
+        assert_eq!(state.global_count(), 1);
+        // Partial refill at 101 is not enough; 120 supplies the full next reply.
+        assert_eq!(state.try_accept(other, 101), None);
+        assert_eq!(state.try_accept(other, 120), Some(12));
     }
 
     #[test]
@@ -124,6 +208,6 @@ mod tests {
         let mut state = PingState::new(&settings(10, 0));
         assert_eq!(state.try_accept(ip, 1), None);
         assert_eq!(state.try_accept(ip, 2), None);
-        assert_eq!(state.source_count(), 0);
+        assert_eq!(state.ip_count(), 0);
     }
 }

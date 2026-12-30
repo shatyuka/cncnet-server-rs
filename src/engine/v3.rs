@@ -1,14 +1,15 @@
 //! V3 relay engine.
 //!
 //! Clients register implicitly by sending traffic with any non-zero `u32`
-//! identifier. Per-endpoint limits key on `ip:port`; a known sender moving
+//! identifier. Per-IP limits key on the address alone; a known sender moving
 //! endpoints must first time out and pass re-registration.
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 
 use crate::config::Settings;
-use crate::protocol::Endpoint;
 use crate::protocol::v3::{COMMAND_DIGEST_LEN, Command, CommandFrame, Header, is_self_send};
+use crate::protocol::{Endpoint, normalize_ip};
 
 use super::ping::PingState;
 use super::{Action, Engine, MaintenanceFlag};
@@ -21,11 +22,11 @@ struct Session {
 
 pub struct V3Engine {
     max_clients: usize,
-    ip_limit: u32,
+    ip_limit: usize,
     client_timeout_secs: u64,
     maintenance: MaintenanceFlag,
     sessions: HashMap<u32, Session>,
-    per_endpoint: HashMap<Endpoint, u32>,
+    per_ip: HashMap<IpAddr, usize>,
     pings: PingState,
     password_digest: Option<[u8; COMMAND_DIGEST_LEN]>,
     last_command_secs: u64,
@@ -41,11 +42,11 @@ impl V3Engine {
         };
         Self {
             max_clients: settings.max_clients,
-            ip_limit: settings.ip_limit as u32,
+            ip_limit: settings.ip_limit,
             client_timeout_secs: settings.client_timeout,
             maintenance,
             sessions: HashMap::with_capacity(settings.max_clients.min(65536)),
-            per_endpoint: HashMap::new(),
+            per_ip: HashMap::new(),
             pings: PingState::new(settings),
             password_digest,
             last_command_secs: now_secs,
@@ -53,32 +54,35 @@ impl V3Engine {
     }
 
     #[inline]
-    fn count_for(&self, endpoint: &Endpoint) -> u32 {
-        self.per_endpoint.get(endpoint).copied().unwrap_or(0)
+    fn count_for(&self, ip: IpAddr) -> usize {
+        self.per_ip.get(&ip).copied().unwrap_or(0)
     }
 
-    fn increment(&mut self, endpoint: Endpoint) {
-        *self.per_endpoint.entry(endpoint).or_insert(0) += 1;
+    fn increment(&mut self, ip: IpAddr) {
+        *self.per_ip.entry(ip).or_insert(0) += 1;
     }
 
-    fn decrement(&mut self, endpoint: Endpoint) {
-        if let Some(count) = self.per_endpoint.get_mut(&endpoint) {
+    fn decrement(&mut self, ip: IpAddr) {
+        if let Some(count) = self.per_ip.get_mut(&ip) {
             *count = count.saturating_sub(1);
             if *count == 0 {
-                self.per_endpoint.remove(&endpoint);
+                self.per_ip.remove(&ip);
             }
         }
     }
 
     fn admit(&mut self, endpoint: Endpoint, old: Option<Endpoint>) -> bool {
-        if self.count_for(&endpoint) >= self.ip_limit {
+        let new_ip = normalize_ip(endpoint.ip);
+        let old_ip = old.map(|old_endpoint| normalize_ip(old_endpoint.ip));
+        if old_ip == Some(new_ip) {
+            return true;
+        }
+        if self.count_for(new_ip) >= self.ip_limit {
             return false;
         }
-        self.increment(endpoint);
-        if let Some(old_endpoint) = old
-            && old_endpoint != endpoint
-        {
-            self.decrement(old_endpoint);
+        self.increment(new_ip);
+        if let Some(old_ip) = old_ip {
+            self.decrement(old_ip);
         }
         true
     }
@@ -119,7 +123,7 @@ impl Engine for V3Engine {
             }
             if receiver_id == 0
                 && PingState::matches(buf, sender_id, receiver_id)
-                && let Some(len) = self.pings.try_accept(from.ip, from.port)
+                && let Some(len) = self.pings.try_accept(from.ip, now_secs)
             {
                 return Action::Echo(len);
             }
@@ -175,18 +179,18 @@ impl Engine for V3Engine {
 
     fn expire(&mut self, now_secs: u64) -> usize {
         let timeout = self.client_timeout_secs;
-        let mut expired_endpoints = Vec::new();
+        let mut expired_ips = Vec::new();
         self.sessions.retain(|_, session| {
             let expired = now_secs.saturating_sub(session.last_seen_secs) >= timeout;
             if expired {
-                expired_endpoints.push(session.endpoint);
+                expired_ips.push(normalize_ip(session.endpoint.ip));
             }
             !expired
         });
-        for endpoint in expired_endpoints {
-            self.decrement(endpoint);
+        for ip in expired_ips {
+            self.decrement(ip);
         }
-        self.pings.reset();
+        self.pings.rotate(now_secs);
         self.sessions.len()
     }
 }
