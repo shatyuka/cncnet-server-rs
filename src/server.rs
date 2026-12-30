@@ -4,7 +4,7 @@
 //! engine state and batch buffers.
 
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
@@ -51,6 +51,7 @@ impl TunnelStats {
 pub enum Control {
     Reserve {
         clients: i64,
+        requester: IpAddr,
         reply: SyncSender<Reservation>,
     },
     Count {
@@ -335,8 +336,12 @@ impl HandlesControl for V3Engine {
 impl HandlesControl for V2Engine {
     fn handle_control(&mut self, control: Control, now_secs: u64) {
         match control {
-            Control::Reserve { clients, reply } => {
-                let reservation = self.reserve(clients);
+            Control::Reserve {
+                clients,
+                requester,
+                reply,
+            } => {
+                let reservation = self.reserve(clients, requester);
                 let _ = reply.send(reservation);
             }
             Control::Count { reply } => {
@@ -779,9 +784,17 @@ impl Datapath {
 }
 
 impl DatapathHandle {
-    pub fn reserve_lobby(&self, clients: i64) -> Reservation {
+    pub fn reserve_lobby(&self, clients: i64, requester: IpAddr) -> Reservation {
         let (reply, response) = mpsc::sync_channel(1);
-        if self.control.send(Control::Reserve { clients, reply }).is_err() {
+        if self
+            .control
+            .send(Control::Reserve {
+                clients,
+                requester,
+                reply,
+            })
+            .is_err()
+        {
             return Reservation::InvalidCount;
         }
         response.recv().unwrap_or(Reservation::InvalidCount)

@@ -500,10 +500,16 @@ mod data_plane_tests {
     fn v2_lobby_reservation_and_relay_end_to_end() {
         let io = FakeIo::new();
         let mut plane = v2_loop(io.clone());
-        assert!(matches!(plane.engine_mut().reserve(1), Reservation::InvalidCount));
-        assert!(matches!(plane.engine_mut().reserve(9), Reservation::InvalidCount));
+        assert!(matches!(
+            plane.engine_mut().reserve(1, "127.0.0.1".parse().unwrap()),
+            Reservation::InvalidCount
+        ));
+        assert!(matches!(
+            plane.engine_mut().reserve(9, "127.0.0.1".parse().unwrap()),
+            Reservation::InvalidCount
+        ));
         assert_eq!(plane.engine().occupied(), 0);
-        let Reservation::Granted(ids) = plane.engine_mut().reserve(2) else {
+        let Reservation::Granted(ids) = plane.engine_mut().reserve(2, "127.0.0.1".parse().unwrap()) else {
             panic!("expected two ids");
         };
         assert_eq!(ids.len(), 2);
@@ -529,7 +535,7 @@ mod data_plane_tests {
         assert_eq!(hijacked.forwarded, 0);
         let own = feed(&mut plane, &io, A, &v2(first, first, b"self"));
         assert_eq!(own.forwarded, 0);
-        let Reservation::Granted(ids) = plane.engine_mut().reserve(3) else {
+        let Reservation::Granted(ids) = plane.engine_mut().reserve(3, "127.0.0.1".parse().unwrap()) else {
             panic!()
         };
         let unclaimed = ids[2] as u16;
@@ -557,17 +563,21 @@ mod data_plane_tests {
                 Ok(io.clone())
             })
             .unwrap();
-        assert!(matches!(plane.engine_mut().reserve(7), Reservation::Granted(ref ids) if ids.len() == 7));
+        assert!(
+            matches!(plane.engine_mut().reserve(7, "127.0.0.1".parse().unwrap()), Reservation::Granted(ref ids) if ids.len() == 7)
+        );
         assert_eq!(plane.engine().occupied(), 7);
         assert!(matches!(
-            plane.engine_mut().reserve(3),
+            plane.engine_mut().reserve(3, "127.0.0.1".parse().unwrap()),
             Reservation::InsufficientCapacity
         ));
         assert_eq!(plane.engine().occupied(), 7);
-        assert!(matches!(plane.engine_mut().reserve(2), Reservation::Granted(ref ids) if ids.len() == 2));
+        assert!(
+            matches!(plane.engine_mut().reserve(2, "127.0.0.1".parse().unwrap()), Reservation::Granted(ref ids) if ids.len() == 2)
+        );
         assert_eq!(plane.engine().occupied(), 9);
         assert!(matches!(
-            plane.engine_mut().reserve(2),
+            plane.engine_mut().reserve(2, "127.0.0.1".parse().unwrap()),
             Reservation::InsufficientCapacity
         ));
         assert_eq!(plane.engine().occupied(), 9);
@@ -616,7 +626,10 @@ mod data_plane_tests {
     fn v2_reserved_slot_survives_until_timeout_then_removed() {
         let io = FakeIo::new();
         let mut plane = v2_loop(io.clone());
-        assert!(matches!(plane.engine_mut().reserve(2), Reservation::Granted(_)));
+        assert!(matches!(
+            plane.engine_mut().reserve(2, "127.0.0.1".parse().unwrap()),
+            Reservation::Granted(_)
+        ));
         assert_eq!(plane.engine().occupied(), 2);
         assert_eq!(engine_expire(&mut plane, 0), 2);
         assert_eq!(engine_expire(&mut plane, 30), 2);
@@ -628,7 +641,7 @@ mod data_plane_tests {
     fn claimed_v2_slot_expires_relative_to_last_seen() {
         let io = FakeIo::new();
         let mut plane = v2_loop(io.clone());
-        let Reservation::Granted(ids) = plane.engine_mut().reserve(2) else {
+        let Reservation::Granted(ids) = plane.engine_mut().reserve(2, "127.0.0.1".parse().unwrap()) else {
             panic!()
         };
         let (first, second) = (ids[0] as u16, ids[1] as u16);
@@ -647,10 +660,16 @@ mod data_plane_tests {
         let mut plane = v2_loop(io.clone());
         let maintenance = plane.engine_mut().maintenance_flag();
         maintenance.store(true);
-        assert!(matches!(plane.engine_mut().reserve(2), Reservation::Maintenance));
+        assert!(matches!(
+            plane.engine_mut().reserve(2, "127.0.0.1".parse().unwrap()),
+            Reservation::Maintenance
+        ));
         assert_eq!(plane.engine().occupied(), 0);
         maintenance.store(false);
-        assert!(matches!(plane.engine_mut().reserve(2), Reservation::Granted(_)));
+        assert!(matches!(
+            plane.engine_mut().reserve(2, "127.0.0.1".parse().unwrap()),
+            Reservation::Granted(_)
+        ));
     }
 
     #[test]
@@ -740,7 +759,7 @@ mod data_plane_tests {
     fn ipv4_only_v2_loop_uses_plain_ipv4_targets() {
         let io = FakeIo::ipv4_only();
         let mut plane = v2_loop(io.clone());
-        let Reservation::Granted(ids) = plane.engine_mut().reserve(2) else {
+        let Reservation::Granted(ids) = plane.engine_mut().reserve(2, "127.0.0.1".parse().unwrap()) else {
             panic!("expected two ids");
         };
         let (first, second) = (ids[0] as u16, ids[1] as u16);

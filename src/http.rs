@@ -143,7 +143,7 @@ fn decode_path(value: &str) -> String {
         .into_owned()
 }
 
-/// Per-IP limiter for maintenance/status requests.
+/// Per-IP fixed-window limiter for HTTP control requests.
 pub struct RequestLimiter {
     counts: IpCounter,
     limit_per_ip: u32,
@@ -245,6 +245,9 @@ impl ControlContext {
     }
 
     fn request_endpoint(&mut self, clients: Option<ClientsParam>, peer: IpAddr) -> HttpResponse {
+        if !self.limiter.allow(peer) {
+            return HttpResponse::status(429);
+        }
         let requested = match clients {
             Some(ClientsParam::Invalid) => return HttpResponse::status(400),
             Some(ClientsParam::Value(value)) => value,
@@ -258,7 +261,7 @@ impl ControlContext {
         if self.maintenance.load() {
             return HttpResponse::status(503);
         }
-        match self.datapath.reserve_lobby(requested) {
+        match self.datapath.reserve_lobby(requested, peer) {
             Reservation::Granted(ids) => {
                 tracing::info!(target: "cncnet_tunnel::server", "New V2 lobby from host {peer} with {requested} clients.");
                 let body = format!(
@@ -269,6 +272,7 @@ impl ControlContext {
             }
             Reservation::InvalidCount => HttpResponse::status(400),
             Reservation::Maintenance | Reservation::InsufficientCapacity => HttpResponse::status(503),
+            Reservation::RequesterLimit => HttpResponse::status(429),
         }
     }
 }
@@ -532,6 +536,45 @@ fn handle_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::Engine;
+
+    fn control_with_v2_engine(
+        settings: Settings,
+    ) -> (ControlContext, std::sync::mpsc::Sender<crate::server::Control>) {
+        let clock = crate::clock::Clock::new();
+        let engine =
+            crate::engine::v2::V2Engine::new(&settings, crate::engine::MaintenanceFlag::new(), clock);
+        let (control_tx, control_rx) = std::sync::mpsc::channel::<crate::server::Control>();
+        std::thread::spawn(move || {
+            let mut engine = engine;
+            while let Ok(control) = control_rx.recv() {
+                match control {
+                    crate::server::Control::Reserve {
+                        clients,
+                        requester,
+                        reply,
+                    } => {
+                        let reservation = engine.reserve(clients, requester);
+                        let _ = reply.send(reservation);
+                    }
+                    crate::server::Control::Count { reply } => {
+                        let _ = reply.send(engine.occupied());
+                    }
+                    crate::server::Control::ExpireAndCount { reply } => {
+                        let _ = reply.send(engine.expire(0));
+                    }
+                    crate::server::Control::Wake => {}
+                }
+            }
+        });
+        let context = ControlContext {
+            settings: settings.clone(),
+            maintenance: crate::engine::MaintenanceFlag::new(),
+            datapath: crate::server::DatapathHandle::from_sender(control_tx.clone()),
+            limiter: RequestLimiter::new(settings.ip_limit as u32, 60),
+        };
+        (context, control_tx)
+    }
 
     fn free_tcp_port() -> u16 {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral tcp");
@@ -750,5 +793,51 @@ mod tests {
         assert!(!limiter.allow_at(ip, base));
         assert!(limiter.allow_at(other, base));
         assert!(limiter.allow_at(ip, base + 60));
+    }
+
+    #[test]
+    fn request_checks_per_ip_window_and_held_slot_limit() {
+        let settings = Settings {
+            ip_limit: 2,
+            max_clients: 200,
+            master_announce_interval: 60,
+            ..Settings::default()
+        };
+        let (mut context, _control) = control_with_v2_engine(settings);
+        let a: IpAddr = "198.51.100.10".parse().unwrap();
+        let b: IpAddr = "203.0.113.20".parse().unwrap();
+        let fresh_limiter = |context: &mut ControlContext| {
+            context.limiter = RequestLimiter::new(8, 60);
+        };
+
+        // ip_limit=2 permits two request-window admissions from A.
+        assert_eq!(context.handle("GET", "/request?clients=2", a).status, 200);
+        assert_eq!(context.handle("GET", "/request?clients=2", a).status, 200);
+        assert_eq!(context.handle("GET", "/request?clients=2", a).status, 429);
+        // Another IP has its own request window and held-slot count.
+        assert_eq!(context.handle("GET", "/request?clients=2", b).status, 200);
+
+        // A already holds 4 slots; it may hold up to ip_limit * 8 = 16.
+        fresh_limiter(&mut context);
+        assert_eq!(context.handle("GET", "/request?clients=8", a).status, 200);
+        // A new request window does not bypass the held-slot cap.
+        fresh_limiter(&mut context);
+        assert_eq!(context.handle("GET", "/request?clients=8", a).status, 429);
+        fresh_limiter(&mut context);
+        assert_eq!(context.handle("GET", "/request?clients=2", a).status, 200);
+        fresh_limiter(&mut context);
+        assert_eq!(context.handle("GET", "/request?clients=4", a).status, 429);
+
+        // B still has its own held-slot budget.
+        fresh_limiter(&mut context);
+        assert_eq!(context.handle("GET", "/request?clients=8", b).status, 200);
+        fresh_limiter(&mut context);
+        assert_eq!(context.handle("GET", "/request?clients=2", b).status, 200);
+        fresh_limiter(&mut context);
+        assert_eq!(context.handle("GET", "/request?clients=2", b).status, 200);
+        fresh_limiter(&mut context);
+        assert_eq!(context.handle("GET", "/request?clients=2", b).status, 200);
+        fresh_limiter(&mut context);
+        assert_eq!(context.handle("GET", "/request?clients=2", b).status, 429);
     }
 }
