@@ -563,10 +563,10 @@ fn default_send_buffer(settings: &Settings) -> Option<usize> {
 pub struct Shared {
     pub settings: Settings,
     pub shutdown: Shutdown,
-    pub maintenance_v3: MaintenanceFlag,
     pub maintenance_v2: MaintenanceFlag,
-    pub stats_v3: Arc<TunnelStats>,
+    pub maintenance_v3: MaintenanceFlag,
     pub stats_v2: Arc<TunnelStats>,
+    pub stats_v3: Arc<TunnelStats>,
     pub stats_v4: Arc<TunnelStats>,
 }
 
@@ -575,10 +575,10 @@ impl Shared {
         Arc::new(Self {
             settings,
             shutdown,
-            maintenance_v3: MaintenanceFlag::new(),
             maintenance_v2: MaintenanceFlag::new(),
-            stats_v3: Arc::new(TunnelStats::default()),
+            maintenance_v3: MaintenanceFlag::new(),
             stats_v2: Arc::new(TunnelStats::default()),
+            stats_v3: Arc::new(TunnelStats::default()),
             stats_v4: Arc::new(TunnelStats::default()),
         })
     }
@@ -617,21 +617,21 @@ fn run_services(
     tracing::info!(target: "cncnet_tunnel::server", "Server {} starting.", settings.name);
     let shared = Shared::new(settings.clone(), shutdown.clone());
 
-    guard.v3 = if settings.tunnel_v3_enabled {
-        Some(start_v3(&settings, &shared).map_err(|e| {
-            format!(
-                "failed to start V3 tunnel on UDP {}: {e}",
-                settings.tunnel_v3_port
-            )
-        })?)
-    } else {
-        None
-    };
     guard.v2 = if settings.tunnel_v2_enabled {
         Some(start_v2(&settings, &shared).map_err(|e| {
             format!(
                 "failed to start V2 tunnel on UDP {}: {e}",
                 settings.tunnel_v2_port
+            )
+        })?)
+    } else {
+        None
+    };
+    guard.v3 = if settings.tunnel_v3_enabled {
+        Some(start_v3(&settings, &shared).map_err(|e| {
+            format!(
+                "failed to start V3 tunnel on UDP {}: {e}",
+                settings.tunnel_v3_port
             )
         })?)
     } else {
@@ -667,17 +667,17 @@ fn run_services(
     }
 
     let mut announcements = Vec::new();
-    if let Some(path) = guard.v3.as_ref() {
-        announcements.push(heartbeat::Announcement {
-            version: heartbeat::Version::V3,
-            port: settings.tunnel_v3_port,
-            dual_stack: path.dual_stack,
-        });
-    }
     if let Some(path) = guard.v2.as_ref() {
         announcements.push(heartbeat::Announcement {
             version: heartbeat::Version::V2,
             port: settings.tunnel_v2_port,
+            dual_stack: path.dual_stack,
+        });
+    }
+    if let Some(path) = guard.v3.as_ref() {
+        announcements.push(heartbeat::Announcement {
+            version: heartbeat::Version::V3,
+            port: settings.tunnel_v3_port,
             dual_stack: path.dual_stack,
         });
     }
@@ -689,21 +689,21 @@ fn run_services(
         });
     }
     if settings.master_announce && !announcements.is_empty() {
-        let v3counter = guard.v3.as_ref().map(Datapath::handle);
         let v2counter = guard.v2.as_ref().map(Datapath::handle);
+        let v3counter = guard.v3.as_ref().map(Datapath::handle);
         let v4counter = guard.v4.as_ref().map(Datapath::handle);
-        let mflag3 = shared.maintenance_v3.clone();
         let mflag2 = shared.maintenance_v2.clone();
+        let mflag3 = shared.maintenance_v3.clone();
         let sample = move || {
-            let v3_clients = v3counter.as_ref().map(|p| p.expire_and_count()).unwrap_or(0);
             let v2_clients = v2counter.as_ref().map(|p| p.expire_and_count()).unwrap_or(0);
+            let v3_clients = v3counter.as_ref().map(|p| p.expire_and_count()).unwrap_or(0);
             let v4_clients = v4counter.as_ref().map(|p| p.expire_and_count()).unwrap_or(0);
             Counters {
-                v3_clients,
                 v2_clients,
+                v3_clients,
                 v4_clients,
-                v3_maintenance: mflag3.load(),
                 v2_maintenance: mflag2.load(),
+                v3_maintenance: mflag3.load(),
             }
         };
         let hb_settings = Arc::new(settings.clone());
@@ -733,7 +733,7 @@ fn run_services(
         if shutdown.requested() {
             break;
         }
-        let failed = [guard.v3.as_ref(), guard.v2.as_ref(), guard.v4.as_ref()]
+        let failed = [guard.v2.as_ref(), guard.v3.as_ref(), guard.v4.as_ref()]
             .into_iter()
             .flatten()
             .any(|path| path.is_finished());
@@ -763,8 +763,8 @@ fn run_services(
 
 /// Stops and joins every service started by `run`.
 struct ServiceGuard {
-    v3: Option<Datapath>,
     v2: Option<Datapath>,
+    v3: Option<Datapath>,
     v4: Option<Datapath>,
     http: Option<http::HttpServer>,
     stun: Vec<stun::StunServer>,
@@ -773,7 +773,7 @@ struct ServiceGuard {
 
 impl ServiceGuard {
     fn stop_all(&mut self) -> bool {
-        for path in [self.v3.as_ref(), self.v2.as_ref(), self.v4.as_ref()]
+        for path in [self.v2.as_ref(), self.v3.as_ref(), self.v4.as_ref()]
             .into_iter()
             .flatten()
         {
@@ -790,12 +790,12 @@ impl ServiceGuard {
             let _ = handle.join();
         }
         let mut thread_error = false;
-        if let Some(path) = self.v3.take()
+        if let Some(path) = self.v2.take()
             && path.join().is_err()
         {
             thread_error = true;
         }
-        if let Some(path) = self.v2.take()
+        if let Some(path) = self.v3.take()
             && path.join().is_err()
         {
             thread_error = true;
@@ -811,8 +811,8 @@ impl ServiceGuard {
 
 pub fn run(settings: Settings, external_shutdown: Option<Shutdown>) -> Result<(), String> {
     let mut guard = ServiceGuard {
-        v3: None,
         v2: None,
+        v3: None,
         v4: None,
         http: None,
         stun: Vec::new(),

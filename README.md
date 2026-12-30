@@ -9,6 +9,8 @@ CnCNet tunnel server in Rust.
 - V4 matchmaking: UDP 50002 (opt-in)
 - STUN: UDP 3478 and 8054
 
+The ports above are defaults. If the corresponding feature is enabled, make sure to allow its ports through the firewall.
+
 ## Build
 
 ```sh
@@ -23,34 +25,35 @@ cncnet-tunnel --name "My Server"
 ```
 
 ```text
--n, --name <NAME>                      Server name (required)
-    --tunnel-v3-port <PORT>            V3 tunnel UDP port (default 50001)
-    --tunnel-v2-port <PORT>            V2 tunnel UDP and HTTP port (default 50000)
-    --tunnel-v4, --v4 [BOOL]           Enable V4 matchmaking UDP server (default false)
-    --tunnel-v4-port <PORT>            V4 matchmaking UDP port (default 50002)
--m, --max-clients <N>                  Max tunnel clients (default 200)
-    --master-announce [BOOL]           Enable master heartbeats (default true)
-    --master-password <PASSWORD>       Master heartbeat password
-    --maintenance-password <PASSWORD>  Maintenance password
-    --master-server-url <URL>          Master announce endpoint
--i, --ip-limit <N>                     Per-IP limit (default 8)
-    --peer-to-peer [BOOL]              Enable STUN (UDP 3478 and 8054, default true)
-    --tunnel-v3, --v3 [BOOL]           Enable V3 tunnel (default true)
-    --tunnel-v2, --v2 [BOOL]           Enable V2 tunnel (default true)
-    --log-level <LEVEL>                Log level (default warning)
-    --announce-ipv4, --ipv4 [BOOL]     Announce IPv4 (default true)
-    --announce-ipv6, --ipv6 [BOOL]     Announce IPv6 (default false)
-    --max-packet-size <BYTES>          Max UDP payload (default 2048)
-    --max-pings-global <N>             Global ping replies per 60 seconds, refilled continuously (default 1024)
-    --max-pings-per-ip <N>             Ping replies per IP per 60-second window (default 20)
-    --master-announce-interval <SECS>  Heartbeat/cleanup interval (default 60)
--t, --client-timeout <SECS>            Client timeout (default 60)
-    --matchmaking-max-clients <N>      V4 matchmaking client limit, at least 2 (default 2000)
-    --matchmaking-client-timeout <SECS> V4 matchmaking idle timeout, at least 10 (default 25)
-    --matchmaking-ip-limit <N>         V4 matchmaking clients per IP, at least 1 (default 32)
-    --matchmaking-max-relay-bytes <BYTES>  Max relayed V4 negotiation packet, 64..=2048 and <= --max-packet-size (default 1200)
--h, --help                             Print help
--V, --version                          Print version
+-n, --name <NAME>                            Server name (required)
+-p, --port <PORT>                            Base port: V2 uses PORT, V3 PORT+1, V4 PORT+2
+    --tunnel-v2, --v2 [BOOL]                 Enable V2 tunnel (default true)
+    --tunnel-v2-port <PORT>                  V2 tunnel UDP and HTTP port (default 50000, or --port)
+    --tunnel-v3, --v3 [BOOL]                 Enable V3 tunnel (default true)
+    --tunnel-v3-port <PORT>                  V3 tunnel UDP port (default 50001, or --port + 1)
+    --tunnel-v4, --v4, --matchmaking [BOOL]  Enable V4 matchmaking server (default false)
+    --tunnel-v4-port <PORT>                  V4 matchmaking UDP port (default 50002, or --port + 2)
+    --matchmaking-max-clients <N>            V4 matchmaking client limit, at least 2 (default 2000)
+    --matchmaking-client-timeout <SECS>      V4 matchmaking idle timeout, at least 10 (default 25)
+    --matchmaking-ip-limit <N>               V4 matchmaking clients per IP, at least 1 (default 32)
+    --matchmaking-max-relay-bytes <BYTES>    Max relayed V4 negotiation packet, 64..=2048 and <= --max-packet-size (default 1200)
+-m, --max-clients <N>                        Max tunnel clients (default 200)
+    --master-announce [BOOL]                 Enable master heartbeats (default true)
+    --master-password <PASSWORD>             Master heartbeat password
+    --maintenance-password <PASSWORD>        Maintenance password
+    --master-server-url <URL>                Master announce endpoint
+-i, --ip-limit <N>                           Per-IP limit (default 8)
+    --peer-to-peer [BOOL]                    Enable STUN (UDP 3478 and 8054, default true)
+    --log-level <LEVEL>                      Log level (default warning)
+    --announce-ipv4, --ipv4 [BOOL]           Announce IPv4 (default true)
+    --announce-ipv6, --ipv6 [BOOL]           Announce IPv6 (default false)
+    --max-packet-size <BYTES>                Max UDP payload (default 2048)
+    --max-pings-global <N>                   Global ping replies per 60 seconds, refilled continuously (default 1024)
+    --max-pings-per-ip <N>                   Ping replies per IP per 60-second window (default 20)
+    --master-announce-interval <SECS>        Heartbeat/cleanup interval (default 60)
+-t, --client-timeout <SECS>                  Client timeout (default 60)
+-h, --help                                   Print help
+-V, --version                                Print version
 ```
 
 ## License

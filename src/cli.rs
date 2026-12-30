@@ -76,37 +76,89 @@ struct Cli {
     #[arg(short, long, value_name = "NAME")]
     name: String,
 
-    /// Port used for the V3 tunnel server
+    /// Base port: V2 uses PORT, V3 PORT+1, V4 PORT+2
+    #[arg(
+        short = 'p',
+        long,
+        value_name = "PORT",
+        value_parser = value_parser!(u16).range(..=65532)
+    )]
+    port: Option<u16>,
+
+    /// Enable the V2 tunnel server
+    #[arg(long, visible_alias = "v2", action = ArgAction::Set, num_args = 0..=1, default_value_t = true,
+          default_missing_value = "true", value_parser = BoolishValueParser::new())]
+    tunnel_v2: bool,
+
+    /// Port used for the V2 tunnel server (default 50000, or --port)
+    #[arg(
+        long,
+        value_name = "PORT",
+        value_parser = value_parser!(u16).range(1024..=65534)
+    )]
+    tunnel_v2_port: Option<u16>,
+
+    /// Enable the V3 tunnel server
+    #[arg(long, visible_alias = "v3", action = ArgAction::Set, num_args = 0..=1, default_value_t = true,
+          default_missing_value = "true", value_parser = BoolishValueParser::new())]
+    tunnel_v3: bool,
+
+    /// Port used for the V3 tunnel server (default 50001, or --port + 1)
     #[arg(
         long = "tunnel-v3-port",
         value_name = "PORT",
-        default_value_t = DEFAULT_TUNNEL_V3_PORT,
         value_parser = value_parser!(u16).range(1024..=65534)
     )]
-    tunnel_v3_port: u16,
-
-    /// Port used for the V2 tunnel server
-    #[arg(
-        long,
-        value_name = "PORT",
-        default_value_t = DEFAULT_TUNNEL_V2_PORT,
-        value_parser = value_parser!(u16).range(1024..=65534)
-    )]
-    tunnel_v2_port: u16,
+    tunnel_v3_port: Option<u16>,
 
     /// Enable the V4 matchmaking server
-    #[arg(long, visible_alias = "v4", action = ArgAction::Set, num_args = 0..=1, default_value_t = false,
+    #[arg(long, visible_aliases = ["v4", "matchmaking"], action = ArgAction::Set, num_args = 0..=1, default_value_t = false,
           default_missing_value = "true", value_parser = BoolishValueParser::new())]
     tunnel_v4: bool,
 
-    /// Port used for the V4 matchmaking UDP server
+    /// Port used for the V4 matchmaking UDP server (default 50002, or --port + 2)
     #[arg(
         long,
         value_name = "PORT",
-        default_value_t = DEFAULT_TUNNEL_V4_PORT,
         value_parser = value_parser!(u16).range(1024..=65534)
     )]
-    tunnel_v4_port: u16,
+    tunnel_v4_port: Option<u16>,
+
+    /// Maximum clients allowed on the V4 matchmaking server
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = DEFAULT_MATCHMAKING_MAX_CLIENTS as u64,
+        value_parser = value_parser!(u64).range(2..)
+    )]
+    matchmaking_max_clients: u64,
+
+    /// Idle timeout in seconds for V4 matchmaking clients
+    #[arg(
+        long,
+        value_name = "SECS",
+        default_value_t = DEFAULT_MATCHMAKING_CLIENT_TIMEOUT,
+        value_parser = value_parser!(u64).range(10..)
+    )]
+    matchmaking_client_timeout: u64,
+
+    /// Maximum V4 matchmaking clients allowed per IP address
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = DEFAULT_MATCHMAKING_IP_LIMIT as u64,
+        value_parser = value_parser!(u64).range(1..=u64::from(u32::MAX))
+    )]
+    matchmaking_ip_limit: u64,
+
+    /// Maximum bytes in a relayed V4 matchmaking negotiation packet
+    #[arg(
+        long,
+        value_name = "BYTES",
+        default_value_t = DEFAULT_MATCHMAKING_MAX_RELAY_BYTES as u64,
+        value_parser = value_parser!(u64).range(64..=2048)
+    )]
+    matchmaking_max_relay_bytes: u64,
 
     /// Maximum clients allowed on the tunnel server
     #[arg(
@@ -150,16 +202,6 @@ struct Cli {
           default_missing_value = "true", value_parser = BoolishValueParser::new())]
     peer_to_peer: bool,
 
-    /// Enable the V3 tunnel server
-    #[arg(long, visible_alias = "v3", action = ArgAction::Set, num_args = 0..=1, default_value_t = true,
-          default_missing_value = "true", value_parser = BoolishValueParser::new())]
-    tunnel_v3: bool,
-
-    /// Enable the V2 tunnel server
-    #[arg(long, visible_alias = "v2", action = ArgAction::Set, num_args = 0..=1, default_value_t = true,
-          default_missing_value = "true", value_parser = BoolishValueParser::new())]
-    tunnel_v2: bool,
-
     /// Log level
     #[arg(long, value_name = "LEVEL", default_value = "warning", value_parser = parse_log_level)]
     log_level: LogLevel,
@@ -200,52 +242,32 @@ struct Cli {
     #[arg(short = 't', long, value_name = "SECS", default_value_t = DEFAULT_CLIENT_TIMEOUT,
           value_parser = value_parser!(u64).range(30..))]
     client_timeout: u64,
-
-    /// Maximum clients allowed on the V4 matchmaking server
-    #[arg(
-        long,
-        value_name = "N",
-        default_value_t = DEFAULT_MATCHMAKING_MAX_CLIENTS as u64,
-        value_parser = value_parser!(u64).range(2..)
-    )]
-    matchmaking_max_clients: u64,
-
-    /// Idle timeout in seconds for V4 matchmaking clients
-    #[arg(
-        long,
-        value_name = "SECS",
-        default_value_t = DEFAULT_MATCHMAKING_CLIENT_TIMEOUT,
-        value_parser = value_parser!(u64).range(10..)
-    )]
-    matchmaking_client_timeout: u64,
-
-    /// Maximum V4 matchmaking clients allowed per IP address
-    #[arg(
-        long,
-        value_name = "N",
-        default_value_t = DEFAULT_MATCHMAKING_IP_LIMIT as u64,
-        value_parser = value_parser!(u64).range(1..=u64::from(u32::MAX))
-    )]
-    matchmaking_ip_limit: u64,
-
-    /// Maximum bytes in a relayed V4 matchmaking negotiation packet
-    #[arg(
-        long,
-        value_name = "BYTES",
-        default_value_t = DEFAULT_MATCHMAKING_MAX_RELAY_BYTES as u64,
-        value_parser = value_parser!(u64).range(64..=2048)
-    )]
-    matchmaking_max_relay_bytes: u64,
 }
 
 impl From<Cli> for Settings {
     fn from(cli: Cli) -> Self {
+        let base_port = cli.port;
+        let tunnel_v2_port = cli.tunnel_v2_port.or(base_port).unwrap_or(DEFAULT_TUNNEL_V2_PORT);
+        let tunnel_v3_port = cli
+            .tunnel_v3_port
+            .or_else(|| base_port.map(|port| port + 1))
+            .unwrap_or(DEFAULT_TUNNEL_V3_PORT);
+        let tunnel_v4_port = cli
+            .tunnel_v4_port
+            .or_else(|| base_port.map(|port| port + 2))
+            .unwrap_or(DEFAULT_TUNNEL_V4_PORT);
         Self {
             name: cli.name,
-            tunnel_v3_port: cli.tunnel_v3_port,
-            tunnel_v2_port: cli.tunnel_v2_port,
+            tunnel_v2_enabled: cli.tunnel_v2,
+            tunnel_v3_enabled: cli.tunnel_v3,
             tunnel_v4_enabled: cli.tunnel_v4,
-            tunnel_v4_port: cli.tunnel_v4_port,
+            tunnel_v2_port,
+            tunnel_v3_port,
+            tunnel_v4_port,
+            matchmaking_max_clients: cli.matchmaking_max_clients as usize,
+            matchmaking_client_timeout: cli.matchmaking_client_timeout,
+            matchmaking_ip_limit: cli.matchmaking_ip_limit as usize,
+            matchmaking_max_relay_bytes: cli.matchmaking_max_relay_bytes as usize,
             max_clients: cli.max_clients as usize,
             master_announce: cli.master_announce,
             master_password: cli.master_password,
@@ -253,8 +275,6 @@ impl From<Cli> for Settings {
             master_server_url: cli.master_server_url,
             ip_limit: cli.ip_limit as usize,
             peer_to_peer: cli.peer_to_peer,
-            tunnel_v3_enabled: cli.tunnel_v3,
-            tunnel_v2_enabled: cli.tunnel_v2,
             log_level: cli.log_level,
             announce_ipv4: cli.announce_ipv4,
             announce_ipv6: cli.announce_ipv6,
@@ -263,10 +283,6 @@ impl From<Cli> for Settings {
             max_pings_per_ip: cli.max_pings_per_ip,
             master_announce_interval: cli.master_announce_interval,
             client_timeout: cli.client_timeout,
-            matchmaking_max_clients: cli.matchmaking_max_clients as usize,
-            matchmaking_client_timeout: cli.matchmaking_client_timeout,
-            matchmaking_ip_limit: cli.matchmaking_ip_limit as usize,
-            matchmaking_max_relay_bytes: cli.matchmaking_max_relay_bytes as usize,
             stun_ports: crate::config::DEFAULT_STUN_PORTS,
         }
     }
@@ -295,9 +311,10 @@ mod tests {
     #[test]
     fn defaults_are_sane() {
         let settings = run(&["--name", "DEV"]).unwrap();
-        assert_eq!(settings.tunnel_v3_port, 50001);
-        assert_eq!(settings.tunnel_v2_port, 50000);
+        assert!(settings.tunnel_v2_enabled && settings.tunnel_v3_enabled);
         assert!(!settings.tunnel_v4_enabled);
+        assert_eq!(settings.tunnel_v2_port, 50000);
+        assert_eq!(settings.tunnel_v3_port, 50001);
         assert_eq!(settings.tunnel_v4_port, 50002);
         assert_eq!(settings.max_clients, 200);
         assert_eq!(settings.ip_limit, 8);
@@ -311,7 +328,6 @@ mod tests {
         assert_eq!(settings.matchmaking_ip_limit, 32);
         assert_eq!(settings.matchmaking_max_relay_bytes, 1200);
         assert_eq!(settings.log_level, LogLevel::Warning);
-        assert!(settings.tunnel_v3_enabled && settings.tunnel_v2_enabled);
         assert!(settings.master_announce && settings.peer_to_peer);
         assert!(settings.announce_ipv4);
         assert!(!settings.announce_ipv6);
@@ -327,18 +343,18 @@ mod tests {
         let settings = run(&[
             "-n",
             "Standard",
-            "--tunnel-v3-port",
-            "51001",
+            "--v2",
+            "false",
             "--tunnel-v2-port",
             "51000",
+            "--tunnel-v3-port",
+            "51001",
             "--tunnel-v4",
             "true",
             "--tunnel-v4-port",
             "51002",
             "-m",
             "250",
-            "--tunnel-v2",
-            "false",
             "-i",
             "10",
             "--max-packet-size",
@@ -372,13 +388,14 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(settings.name, "Standard");
-        assert_eq!(settings.tunnel_v3_port, 51001);
+        assert!(!settings.tunnel_v2_enabled);
         assert_eq!(settings.tunnel_v2_port, 51000);
+        assert_eq!(settings.tunnel_v3_port, 51001);
         assert!(settings.tunnel_v4_enabled);
         assert_eq!(settings.tunnel_v4_port, 51002);
         assert_eq!(settings.max_clients, 250);
         assert!(!settings.master_announce && !settings.peer_to_peer);
-        assert!(!settings.tunnel_v2_enabled && settings.tunnel_v3_enabled);
+        assert!(settings.tunnel_v3_enabled);
         assert_eq!(settings.ip_limit, 10);
         assert_eq!(settings.max_packet_size, 4096);
         assert_eq!(settings.max_pings_global, 100);
@@ -392,6 +409,75 @@ mod tests {
         assert_eq!(settings.log_level, LogLevel::Debug);
         assert_eq!(settings.master_password, "mpw");
         assert_eq!(settings.maintenance_password, "maint");
+    }
+
+    #[test]
+    fn base_port_sets_tunnel_ports_and_individual_overrides_win() {
+        let derived = run(&["--name", "ports", "-p", "51000"]).unwrap();
+        assert_eq!(derived.tunnel_v2_port, 51000);
+        assert_eq!(derived.tunnel_v3_port, 51001);
+        assert_eq!(derived.tunnel_v4_port, 51002);
+
+        let long = run(&["--name", "ports", "--port", "52000"]).unwrap();
+        assert_eq!(
+            (long.tunnel_v2_port, long.tunnel_v3_port, long.tunnel_v4_port),
+            (52000, 52001, 52002)
+        );
+
+        let overridden = run(&[
+            "--name",
+            "ports",
+            "--port",
+            "51000",
+            "--tunnel-v2-port",
+            "52000",
+            "--tunnel-v4-port",
+            "53000",
+        ])
+        .unwrap();
+        assert_eq!(overridden.tunnel_v2_port, 52000);
+        assert_eq!(overridden.tunnel_v3_port, 51001);
+        assert_eq!(overridden.tunnel_v4_port, 53000);
+
+        let reverse_override =
+            run(&["--name", "ports", "--tunnel-v3-port", "53001", "--port", "51000"]).unwrap();
+        assert_eq!(reverse_override.tunnel_v2_port, 51000);
+        assert_eq!(reverse_override.tunnel_v3_port, 53001);
+        assert_eq!(reverse_override.tunnel_v4_port, 51002);
+    }
+
+    #[test]
+    fn base_port_range_allows_all_derived_tunnel_ports() {
+        for port in [0u16, 1, 80, 1023, 1024] {
+            let existing_overrides = run(&[
+                "--name",
+                "ports",
+                "--port",
+                &port.to_string(),
+                "--tunnel-v2-port",
+                "51000",
+                "--tunnel-v3-port",
+                "51001",
+                "--tunnel-v4-port",
+                "51002",
+            ])
+            .unwrap();
+            assert_eq!(
+                (
+                    existing_overrides.tunnel_v2_port,
+                    existing_overrides.tunnel_v3_port,
+                    existing_overrides.tunnel_v4_port
+                ),
+                (51000, 51001, 51002)
+            );
+        }
+        let high = run(&["--name", "ports", "--port", "65532"]).unwrap();
+        assert_eq!(
+            (high.tunnel_v2_port, high.tunnel_v3_port, high.tunnel_v4_port),
+            (65532, 65533, 65534)
+        );
+        assert!(run(&["--name", "ports", "--port", "65533"]).is_err());
+        assert!(run(&["--name", "ports", "-p", "65535"]).is_err());
     }
 
     #[test]
@@ -435,6 +521,21 @@ mod tests {
         .unwrap();
         assert!(!aliases.tunnel_v2_enabled && !aliases.tunnel_v3_enabled);
         assert!(!aliases.announce_ipv4 && !aliases.announce_ipv6);
+
+        let matchmaking = run(&[
+            "--name",
+            "x",
+            "--tunnel-v2",
+            "false",
+            "--tunnel-v3",
+            "false",
+            "--matchmaking",
+            "--peer-to-peer",
+            "false",
+        ])
+        .unwrap();
+        assert!(!matchmaking.tunnel_v2_enabled && !matchmaking.tunnel_v3_enabled);
+        assert!(matchmaking.tunnel_v4_enabled);
     }
 
     #[test]
@@ -442,6 +543,7 @@ mod tests {
         assert!(run(&[]).is_err());
         assert!(run(&["--name", ""]).is_err());
         assert!(run(&["--name", "a;b"]).unwrap_err().contains(';'));
+        assert!(run(&["--name", "x", "--tunnel-v2-port", "1023"]).is_err());
         assert!(run(&["--name", "x", "--tunnel-v3-port", "1023"]).is_err());
         assert!(run(&["--name", "x", "--tunnel-v3-port", "65535"]).is_err());
         assert!(run(&["--name", "x", "--tunnel-v4-port", "1023"]).is_err());

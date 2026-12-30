@@ -245,11 +245,11 @@ mod windows_iphelper {
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Counters {
-    pub v3_clients: usize,
     pub v2_clients: usize,
+    pub v3_clients: usize,
     pub v4_clients: usize,
-    pub v3_maintenance: bool,
     pub v2_maintenance: bool,
+    pub v3_maintenance: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -479,11 +479,11 @@ mod tests {
                 &list,
                 announcer,
                 move || Counters {
-                    v3_clients: 5,
                     v2_clients: 3,
+                    v3_clients: 5,
                     v4_clients: 0,
-                    v3_maintenance: false,
                     v2_maintenance: true,
+                    v3_maintenance: false,
                 },
                 shutdown,
             )

@@ -1,7 +1,7 @@
 //! Runtime configuration and validation.
 
-pub const DEFAULT_TUNNEL_V3_PORT: u16 = 50001;
 pub const DEFAULT_TUNNEL_V2_PORT: u16 = 50000;
+pub const DEFAULT_TUNNEL_V3_PORT: u16 = 50001;
 pub const DEFAULT_TUNNEL_V4_PORT: u16 = 50002;
 pub const DEFAULT_STUN_PORTS: [u16; 2] = [3478, 8054];
 pub const DEFAULT_MAX_CLIENTS: usize = 200;
@@ -79,9 +79,11 @@ impl LogLevel {
 #[derive(Debug, Clone)]
 pub struct Settings {
     pub name: String,
-    pub tunnel_v3_port: u16,
-    pub tunnel_v2_port: u16,
+    pub tunnel_v2_enabled: bool,
+    pub tunnel_v3_enabled: bool,
     pub tunnel_v4_enabled: bool,
+    pub tunnel_v2_port: u16,
+    pub tunnel_v3_port: u16,
     pub tunnel_v4_port: u16,
     pub max_clients: usize,
     pub master_announce: bool,
@@ -90,8 +92,6 @@ pub struct Settings {
     pub master_server_url: String,
     pub ip_limit: usize,
     pub peer_to_peer: bool,
-    pub tunnel_v3_enabled: bool,
-    pub tunnel_v2_enabled: bool,
     pub log_level: LogLevel,
     pub announce_ipv4: bool,
     pub announce_ipv6: bool,
@@ -111,9 +111,11 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             name: String::new(),
-            tunnel_v3_port: DEFAULT_TUNNEL_V3_PORT,
-            tunnel_v2_port: DEFAULT_TUNNEL_V2_PORT,
+            tunnel_v2_enabled: true,
+            tunnel_v3_enabled: true,
             tunnel_v4_enabled: false,
+            tunnel_v2_port: DEFAULT_TUNNEL_V2_PORT,
+            tunnel_v3_port: DEFAULT_TUNNEL_V3_PORT,
             tunnel_v4_port: DEFAULT_TUNNEL_V4_PORT,
             max_clients: DEFAULT_MAX_CLIENTS,
             master_announce: true,
@@ -122,8 +124,6 @@ impl Default for Settings {
             master_server_url: DEFAULT_MASTER_SERVER_URL.to_string(),
             ip_limit: DEFAULT_IP_LIMIT,
             peer_to_peer: true,
-            tunnel_v3_enabled: true,
-            tunnel_v2_enabled: true,
             log_level: LogLevel::Warning,
             announce_ipv4: true,
             announce_ipv6: false,
@@ -150,8 +150,8 @@ impl Settings {
             return Err("--name cannot contain the character ;".to_string());
         }
         for (label, port) in [
-            ("--tunnel-v3-port", self.tunnel_v3_port),
             ("--tunnel-v2-port", self.tunnel_v2_port),
+            ("--tunnel-v3-port", self.tunnel_v3_port),
             ("--tunnel-v4-port", self.tunnel_v4_port),
         ] {
             if !(1024..=65534).contains(&port) {
@@ -185,7 +185,7 @@ impl Settings {
         if self.tunnel_v4_enabled && self.matchmaking_max_relay_bytes > self.max_packet_size {
             return Err("MatchmakingMaxRelayBytes cannot exceed MaxPacketSize".to_string());
         }
-        if !self.tunnel_v3_enabled && !self.tunnel_v2_enabled && !self.tunnel_v4_enabled && !self.peer_to_peer
+        if !self.tunnel_v2_enabled && !self.tunnel_v3_enabled && !self.tunnel_v4_enabled && !self.peer_to_peer
         {
             return Err("No tunnel or peer to peer enabled.".to_string());
         }
