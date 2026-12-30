@@ -147,18 +147,19 @@ impl Engine for V3Engine {
                 }
             }
             None => {
-                if self.sessions.len() < self.max_clients
-                    && !self.maintenance.load()
-                    && self.admit(from, None)
+                if self.sessions.len() >= self.max_clients
+                    || self.maintenance.load()
+                    || !self.admit(from, None)
                 {
-                    self.sessions.insert(
-                        sender_id,
-                        Session {
-                            endpoint: from,
-                            last_seen_secs: now,
-                        },
-                    );
+                    return Action::None;
                 }
+                self.sessions.insert(
+                    sender_id,
+                    Session {
+                        endpoint: from,
+                        last_seen_secs: now,
+                    },
+                );
             }
         }
 

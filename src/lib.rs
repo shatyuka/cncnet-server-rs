@@ -369,7 +369,7 @@ mod data_plane_tests {
     }
 
     #[test]
-    fn capacity_denied_sender_still_reaches_known_receiver_but_is_not_remembered() {
+    fn capacity_denied_sender_is_dropped_and_not_remembered() {
         let io = FakeIo::new();
         let settings = crate::config::Settings {
             max_clients: 2,
@@ -389,12 +389,15 @@ mod data_plane_tests {
         assert_eq!(plane.engine().client_count(), 2);
         let c = "192.0.2.44:50000";
         let denied = feed(&mut plane, &io, c, &v3(3, 2, b"from-c"));
-        assert_eq!(denied.forwarded, 1);
-        assert_eq!(io.take_outbound(), vec![(mapped(B), v3(3, 2, b"from-c"))]);
+        assert_eq!(denied.forwarded, 0);
+        assert!(io.outbound().is_empty());
         assert_eq!(plane.engine().client_count(), 2);
         let to_c = feed(&mut plane, &io, A, &v3(1, 3, b"to-c"));
         assert_eq!(to_c.forwarded, 0);
         assert!(io.outbound().is_empty());
+        let existing = feed(&mut plane, &io, A, &v3(1, 2, b"still-works"));
+        assert_eq!(existing.forwarded, 1);
+        assert_eq!(io.take_outbound(), vec![(mapped(B), v3(1, 2, b"still-works"))]);
     }
 
     #[test]
