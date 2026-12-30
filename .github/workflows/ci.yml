@@ -1,0 +1,139 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test --quiet
+
+  windows:
+    name: Windows
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test --quiet
+
+  macos:
+    name: macOS
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 90
+    env:
+      IDROID_WORK_DIR: /tmp/idroid-work
+      HOST_RUST_CACHE: /tmp/idroid-work/caches/rust
+    steps:
+      - uses: actions/checkout@v4
+
+      # The iDroid rootfs is recreated by fwprep on every run, so caches must
+      # live outside $ROOT and be bind-mounted into the guest after setup.
+      - name: Cache guest Rust toolchain and Cargo state
+        uses: actions/cache@v4
+        with:
+          path: |
+            /tmp/idroid-work/caches/rust/rustup
+            /tmp/idroid-work/caches/rust/cargo
+            /tmp/idroid-work/caches/rust/target
+          key: idroid-macos-rust-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            idroid-macos-rust-
+
+      - name: Set up iDroid macOS guest
+        id: xcode
+        uses: owngoal-dev/xcodebuild-linux-action-arm64@v1
+        with:
+          work-dir: ${{ env.IDROID_WORK_DIR }}
+          enable-network: "true"
+          mount-workspace: "true"
+
+      - name: Run macOS test suite inside iDroid guest
+        env:
+          ROOT: ${{ steps.xcode.outputs.root }}
+          RUNNER: ${{ steps.xcode.outputs.runner }}
+          IKERNEL: ${{ steps.xcode.outputs.ikernel }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOST_RUST_CACHE/rustup" "$HOST_RUST_CACHE/cargo" "$HOST_RUST_CACHE/target"
+          mount_cache() {
+            local name="$1" target="$ROOT/work/$1"
+            sudo mkdir -p "$target"
+            sudo mount --bind "$HOST_RUST_CACHE/$name" "$target"
+          }
+          mount_cache rustup
+          mount_cache cargo
+          mount_cache target
+
+          "$RUNNER" --root "$ROOT" --ikernel "$IKERNEL" --timeout 2400 -- /bin/bash -c '
+            set -euo pipefail
+            sw_vers
+            uname -a
+
+            export RUSTUP_HOME=/work/rustup
+            export CARGO_HOME=/work/cargo
+            export CARGO_TARGET_DIR=/work/target
+            if [ ! -x "$CARGO_HOME/bin/cargo" ]; then
+              curl -fsSL https://sh.rustup.rs -o /work/rustup-init.sh
+              sh /work/rustup-init.sh -y --no-modify-path --profile minimal --component clippy --component rustfmt
+            fi
+            export PATH="$CARGO_HOME/bin:$PATH"
+            rustc --version
+            cargo --version
+
+            cd /work/workspace
+            cargo fmt --check
+            cargo clippy --all-targets -- -D warnings
+            cargo test --quiet
+          '
+
+      - name: Clean up guest mounts and workspace
+        if: always()
+        env:
+          ROOT: ${{ steps.xcode.outputs.root }}
+          CLEANUP: ${{ steps.xcode.outputs.cleanup }}
+        run: |
+          set -euo pipefail
+          for name in rustup cargo target; do
+            target="$ROOT/work/$name"
+            if [ -n "$ROOT" ] && mountpoint -q "$target"; then
+              sudo umount -- "$target" || true
+            fi
+          done
+          if [ -n "${CLEANUP:-}" ]; then
+            bash "$CLEANUP"
+          fi
+          if [ -d "$HOST_RUST_CACHE" ]; then
+            sudo chown -R "$(id -u):$(id -g)" "$HOST_RUST_CACHE" || true
+          fi
