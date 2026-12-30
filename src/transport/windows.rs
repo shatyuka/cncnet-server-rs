@@ -55,8 +55,7 @@ impl Backend {
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
                 Err(err) if err.kind() == io::ErrorKind::ConnectionReset => continue,
                 Err(err)
-                    if err.raw_os_error()
-                        == Some(windows_sys::Win32::Networking::WinSock::WSAEMSGSIZE as i32) =>
+                    if err.raw_os_error() == Some(windows_sys::Win32::Networking::WinSock::WSAEMSGSIZE) =>
                 {
                     // A truncated datagram was consumed; report an oversized placeholder
                     // so the caller drops it by length instead of retrying the read.
