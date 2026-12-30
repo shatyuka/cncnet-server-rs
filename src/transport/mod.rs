@@ -306,6 +306,7 @@ impl DatagramSocket {
         if let Some(size) = send_buffer {
             let _ = socket.set_send_buffer_size(size);
         }
+        configure_udp_socket(&socket)?;
         socket.set_nonblocking(true)?;
         let addr: SocketAddr = if dual_stack {
             SocketAddr::from((Ipv6Addr::UNSPECIFIED, port))
@@ -330,6 +331,19 @@ impl DatagramSocket {
     pub fn raw(&self) -> &Socket {
         &self.socket
     }
+}
+
+fn configure_udp_socket(socket: &Socket) -> io::Result<()> {
+    #[cfg(not(windows))]
+    let _ = socket;
+    #[cfg(windows)]
+    {
+        // Windows lets a dual-stack socket bind a port already owned by an
+        // IPv4 socket unless exclusive address use is set. Match Unix so a
+        // port collision fails startup instead of silently sharing the port.
+        socket.set_exclusive_address(true)?;
+    }
+    Ok(())
 }
 
 pub const IDLE_POLL: Duration = Duration::from_millis(20);
@@ -474,6 +488,30 @@ mod tests {
         };
         assert!(socket.is_dual_stack());
         assert!(socket.local_addr().expect("addr").is_ipv6());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dual_stack_bind_rejects_port_occupied_by_ipv4_socket() {
+        let occupied = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).expect("occupy ipv4 port");
+        let port = occupied.local_addr().expect("addr").port();
+        let Err(err) = DatagramSocket::bind(port, None, None) else {
+            panic!("dual-stack bind must not share a port with an existing IPv4 socket");
+        };
+        assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+    }
+
+    #[test]
+    fn second_dual_stack_bind_reports_port_in_use() {
+        let Ok(first) = DatagramSocket::bind(0, None, None) else {
+            eprintln!("skipping: IPv6 unavailable on this host");
+            return;
+        };
+        let port = first.local_addr().expect("addr").port();
+        let Err(err) = DatagramSocket::bind(port, None, None) else {
+            panic!("second bind on the same port must fail");
+        };
+        assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
     }
 
     #[test]
