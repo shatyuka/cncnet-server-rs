@@ -17,6 +17,8 @@ pub const MAX_REQUESTS_PER_IP: u32 = 20;
 pub const MAX_ADDRESSES_GLOBAL: usize = 5000;
 pub const BATCH: usize = 32;
 pub const MAX_DATAGRAM_SIZE: usize = 128;
+// Bound one receive turn so the outer loop can observe the stop flag.
+pub(crate) const MAX_STUN_BATCHES_PER_STEP: usize = 8;
 
 pub struct StunResponder {
     clock: Clock,
@@ -98,7 +100,7 @@ struct StunLoop<IO: DatagramIo> {
 impl<IO: DatagramIo> StunLoop<IO> {
     fn step(&mut self) -> io::Result<()> {
         self.io.poll(Duration::from_millis(20))?;
-        loop {
+        for _ in 0..MAX_STUN_BATCHES_PER_STEP {
             let count = match self.io.recv_batch(&mut self.rx) {
                 Ok(n) => n.min(self.rx.capacity()),
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
@@ -249,6 +251,53 @@ pub fn start(port: u16, clock: Clock) -> io::Result<StunServer> {
 mod tests {
     use super::*;
     use std::net::Ipv6Addr;
+
+    struct FullIo {
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl crate::transport::DatagramIo for FullIo {
+        fn poll(&mut self, _timeout: Duration) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn recv_batch(&mut self, rx: &mut crate::transport::RecvBatch) -> io::Result<usize> {
+            let capacity = rx.capacity();
+            for index in 0..capacity {
+                rx.slot_mut(index)[0] = 0;
+                rx.set_len(index, 1);
+                rx.set_address(index, "203.0.113.1:1234".parse().unwrap());
+            }
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(capacity)
+        }
+
+        fn send_batch(&mut self, _tx: &mut crate::transport::SendBatch) -> io::Result<usize> {
+            Ok(0)
+        }
+
+        fn is_dual_stack(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn stun_step_is_bounded_under_continuous_batches() {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut stun_loop = StunLoop {
+            io: FullIo { calls: calls.clone() },
+            rx: RecvBatch::new(MAX_DATAGRAM_SIZE, BATCH),
+            tx: SendBatch::new(MAX_DATAGRAM_SIZE, BATCH),
+            responder: StunResponder::new(Clock::new()),
+            stats: Arc::new(StunStats::default()),
+            dual_stack: true,
+        };
+        stun_loop.step().unwrap();
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::Relaxed),
+            MAX_STUN_BATCHES_PER_STEP
+        );
+    }
 
     #[test]
     fn reply_matches_known_ipv4_layout() {

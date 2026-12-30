@@ -324,6 +324,73 @@ mod data_plane_tests {
     }
 
     #[test]
+    fn step_processes_bounded_batches_per_call() {
+        let io = FakeIo::new();
+        let mut plane = v3_loop(io.clone());
+        let per_call = crate::server::MAX_RECV_BATCHES_PER_STEP * crate::transport::BATCH_SIZE;
+        let packet = v3(0, 1, b"");
+        for _ in 0..per_call * 2 {
+            io.push_in(A, &packet);
+        }
+
+        let first = plane.step(std::time::Duration::from_millis(0)).unwrap();
+        assert_eq!(first.received, per_call);
+        let second = plane.step(std::time::Duration::from_millis(0)).unwrap();
+        assert_eq!(second.received, per_call);
+        let third = plane.step(std::time::Duration::from_millis(0)).unwrap();
+        assert_eq!(third.received, 0);
+    }
+
+    #[test]
+    fn connection_reset_burst_is_bounded_per_step() {
+        struct ResetIo {
+            calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        impl crate::transport::DatagramIo for ResetIo {
+            fn poll(&mut self, _timeout: std::time::Duration) -> std::io::Result<()> {
+                Ok(())
+            }
+
+            fn recv_batch(&mut self, _rx: &mut crate::transport::RecvBatch) -> std::io::Result<usize> {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "injected reset",
+                ))
+            }
+
+            fn send_batch(&mut self, _tx: &mut crate::transport::SendBatch) -> std::io::Result<usize> {
+                Ok(0)
+            }
+
+            fn is_dual_stack(&self) -> bool {
+                true
+            }
+        }
+
+        let settings = super::in_memory_backend::v3_settings();
+        let clock = crate::clock::Clock::new();
+        let engine = crate::engine::v3::V3Engine::new(
+            &settings,
+            crate::engine::MaintenanceFlag::new(),
+            clock.now_secs(),
+        );
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let io_calls = calls.clone();
+        let mut plane = crate::server::DataPlaneLoop::new(engine, clock, 2048, move |_, _| {
+            Ok(ResetIo { calls: io_calls })
+        })
+        .unwrap();
+        let stats = plane.step(std::time::Duration::from_millis(0)).unwrap();
+        assert_eq!(stats.received, 0);
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::Relaxed),
+            crate::server::MAX_RECV_BATCHES_PER_STEP
+        );
+    }
+
+    #[test]
     fn echo_reply_targets_sender_and_truncates_to_twelve_bytes() {
         let io = FakeIo::new();
         let mut plane = v3_loop(io.clone());

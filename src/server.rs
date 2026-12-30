@@ -22,6 +22,12 @@ use crate::transport::{
     BATCH_SIZE, Backend, BatchStats, DatagramIo, DatagramSocket, IDLE_POLL, RecvBatch, SendBatch, StopFlag,
 };
 
+// Leave the receive loop regularly so controls, expiry and stop flags run.
+pub(crate) const MAX_RECV_BATCHES_PER_STEP: usize = 8;
+// Bound synchronous control-plane waits; callers map timeouts to unavailable.
+pub(crate) const CONTROL_RPC_TIMEOUT: Duration = Duration::from_millis(250);
+const RESERVE_DEADLINE_MARGIN: Duration = Duration::from_millis(50);
+
 #[derive(Debug, Default)]
 pub struct TunnelStats {
     pub received: AtomicU64,
@@ -52,6 +58,7 @@ pub enum Control {
     Reserve {
         clients: i64,
         requester: IpAddr,
+        deadline: Instant,
         reply: SyncSender<Reservation>,
     },
     Count {
@@ -144,7 +151,7 @@ impl<E: Engine, IO: DatagramIo> DataPlaneLoop<E, IO> {
         if self.tx.is_empty() {
             return;
         }
-        loop {
+        for _ in 0..self.tx.capacity() {
             let before = self.tx.len();
             match self.io.send_batch(&mut self.tx) {
                 Ok(sent) => {
@@ -180,9 +187,8 @@ impl<E: Engine, IO: DatagramIo> DataPlaneLoop<E, IO> {
 
     pub fn step(&mut self, wait: Duration) -> io::Result<BatchStats> {
         self.io.poll(wait)?;
-        let now_secs = self.clock.now_secs();
         let mut total = BatchStats::default();
-        loop {
+        for _ in 0..MAX_RECV_BATCHES_PER_STEP {
             let received = match self.io.recv_batch(&mut self.rx) {
                 Ok(n) => n.min(self.rx.capacity()),
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
@@ -192,6 +198,7 @@ impl<E: Engine, IO: DatagramIo> DataPlaneLoop<E, IO> {
             if received == 0 {
                 break;
             }
+            let now_secs = self.clock.now_secs();
             let mut stats = self.dispatch(received, now_secs);
             self.flush(&mut stats);
             total.received += stats.received;
@@ -344,10 +351,19 @@ impl HandlesControl for V2Engine {
             Control::Reserve {
                 clients,
                 requester,
+                deadline,
                 reply,
             } => {
+                if Instant::now() >= deadline {
+                    let _ = reply.send(Reservation::Unavailable);
+                    return;
+                }
                 let reservation = self.reserve(clients, requester);
-                let _ = reply.send(reservation);
+                if let Err(mpsc::SendError(reservation)) = reply.send(reservation)
+                    && let Reservation::Granted(ids) = reservation
+                {
+                    self.cancel_reservation(&ids, requester);
+                }
             }
             Control::Count { reply } => {
                 let _ = reply.send(self.occupied());
@@ -693,9 +709,9 @@ fn run_services(
         let mflag2 = shared.maintenance_v2.clone();
         let mflag3 = shared.maintenance_v3.clone();
         let sample = move || {
-            let v2_clients = v2counter.as_ref().map(|p| p.expire_and_count()).unwrap_or(0);
-            let v3_clients = v3counter.as_ref().map(|p| p.expire_and_count()).unwrap_or(0);
-            let v4_clients = v4counter.as_ref().map(|p| p.expire_and_count()).unwrap_or(0);
+            let v2_clients = sample_client_count(v2counter.as_ref(), 2);
+            let v3_clients = sample_client_count(v3counter.as_ref(), 3);
+            let v4_clients = sample_client_count(v4counter.as_ref(), 4);
             Counters {
                 v2_clients,
                 v3_clients,
@@ -851,35 +867,58 @@ impl Datapath {
 
 impl DatapathHandle {
     pub fn reserve_lobby(&self, clients: i64, requester: IpAddr) -> Reservation {
+        let started = Instant::now();
+        let caller_deadline = started + CONTROL_RPC_TIMEOUT;
+        let data_deadline = started + CONTROL_RPC_TIMEOUT.saturating_sub(RESERVE_DEADLINE_MARGIN);
         let (reply, response) = mpsc::sync_channel(1);
         if self
             .control
             .send(Control::Reserve {
                 clients,
                 requester,
+                deadline: data_deadline,
                 reply,
             })
             .is_err()
         {
-            return Reservation::InvalidCount;
+            return Reservation::Unavailable;
         }
-        response.recv().unwrap_or(Reservation::InvalidCount)
+        let remaining = caller_deadline.saturating_duration_since(Instant::now());
+        response
+            .recv_timeout(remaining)
+            .unwrap_or(Reservation::Unavailable)
     }
 
-    pub fn control_count(&self) -> usize {
+    pub fn control_count(&self) -> Option<usize> {
         let (reply, response) = mpsc::sync_channel(1);
         if self.control.send(Control::Count { reply }).is_err() {
-            return 0;
+            return None;
         }
-        response.recv().unwrap_or(0)
+        response.recv_timeout(CONTROL_RPC_TIMEOUT).ok()
     }
 
-    pub fn expire_and_count(&self) -> usize {
+    pub fn expire_and_count(&self) -> Option<usize> {
         let (reply, response) = mpsc::sync_channel(1);
         if self.control.send(Control::ExpireAndCount { reply }).is_err() {
-            return 0;
+            return None;
         }
-        response.recv().unwrap_or(0)
+        response.recv_timeout(CONTROL_RPC_TIMEOUT).ok()
+    }
+}
+
+fn sample_client_count(handle: Option<&DatapathHandle>, version: u8) -> usize {
+    match handle.and_then(DatapathHandle::expire_and_count) {
+        Some(count) => count,
+        None => {
+            if handle.is_some() {
+                tracing::warn!(
+                    target: "cncnet_server::server",
+                    version,
+                    "Timed out sampling tunnel clients."
+                );
+            }
+            0
+        }
     }
 }
 
@@ -889,6 +928,73 @@ mod tests {
     #[cfg(not(windows))]
     use std::net::Ipv6Addr;
     use std::net::{Ipv4Addr, TcpListener, UdpSocket};
+
+    #[test]
+    fn control_rpc_times_out_when_datapath_is_unresponsive() {
+        let (tx, rx) = mpsc::channel::<Control>();
+        let handle = DatapathHandle::from_sender(tx);
+        let requester: IpAddr = "198.51.100.10".parse().unwrap();
+
+        let started = Instant::now();
+        assert!(matches!(
+            handle.reserve_lobby(2, requester),
+            Reservation::Unavailable
+        ));
+        let elapsed = started.elapsed();
+        assert!(elapsed >= CONTROL_RPC_TIMEOUT);
+        assert!(elapsed < CONTROL_RPC_TIMEOUT + Duration::from_secs(5));
+        assert!(handle.control_count().is_none());
+        assert!(handle.expire_and_count().is_none());
+
+        drop(rx);
+        assert!(matches!(
+            handle.reserve_lobby(2, requester),
+            Reservation::Unavailable
+        ));
+        assert!(handle.control_count().is_none());
+        assert!(handle.expire_and_count().is_none());
+    }
+
+    #[test]
+    fn reserve_timeout_does_not_allocate_slots() {
+        let settings = Settings::default();
+        let clock = Clock::new();
+        let mut engine = V2Engine::new(&settings, MaintenanceFlag::new(), clock);
+        let (tx, rx) = mpsc::channel::<Control>();
+        let worker = thread::spawn(move || {
+            let Ok(control) = rx.recv() else {
+                return 0;
+            };
+            thread::sleep(CONTROL_RPC_TIMEOUT + Duration::from_millis(80));
+            engine.handle_control(control, clock.now_secs());
+            engine.occupied()
+        });
+        let handle = DatapathHandle::from_sender(tx);
+        let requester: IpAddr = "198.51.100.10".parse().unwrap();
+        assert!(matches!(
+            handle.reserve_lobby(2, requester),
+            Reservation::Unavailable
+        ));
+        assert_eq!(worker.join().expect("worker thread"), 0);
+    }
+
+    #[test]
+    fn reserve_reply_failure_rolls_back_slots() {
+        let settings = Settings::default();
+        let mut engine = V2Engine::new(&settings, MaintenanceFlag::new(), Clock::new());
+        let (reply, response) = mpsc::sync_channel(1);
+        drop(response);
+        engine.handle_control(
+            Control::Reserve {
+                clients: 2,
+                requester: "198.51.100.10".parse().unwrap(),
+                deadline: Instant::now() + Duration::from_secs(1),
+                reply,
+            },
+            0,
+        );
+        assert_eq!(engine.occupied(), 0);
+    }
 
     #[test]
     fn socket_addr_for_maps_ipv4_only_when_dual_stack() {

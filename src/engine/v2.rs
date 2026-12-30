@@ -222,6 +222,8 @@ pub enum Reservation {
     InvalidCount,
     InsufficientCapacity,
     RequesterLimit,
+    /// The data-plane control channel is closed or did not answer in time.
+    Unavailable,
 }
 
 impl V2Engine {
@@ -342,6 +344,23 @@ impl V2Engine {
         }
         *self.slots_per_requester.entry(requester).or_insert(0) += wanted;
         Reservation::Granted(ids)
+    }
+
+    /// Removes a just-issued reservation when its HTTP caller already timed out.
+    pub fn cancel_reservation(&mut self, ids: &[i32], requester: IpAddr) {
+        let requester = accounting_key(requester);
+        for &id in ids {
+            let Ok(slot_id) = u16::try_from(id) else {
+                continue;
+            };
+            let removable = self
+                .slots
+                .get(&slot_id)
+                .is_some_and(|slot| slot.bound.is_none() && slot.requester == Some(requester));
+            if removable && self.slots.remove(&slot_id).is_some() {
+                self.decrement_requester(requester);
+            }
+        }
     }
 }
 

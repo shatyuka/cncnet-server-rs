@@ -23,6 +23,9 @@ use crate::engine::MaintenanceFlag;
 use crate::engine::v2::{MAX_REQUESTS_GLOBAL, Reservation};
 use crate::server::DatapathHandle;
 
+pub(crate) const MAX_CONCURRENT_CONTROL_RPCS: usize = 32;
+pub(crate) const CONTROL_RPC_QUEUE_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Response produced by the control endpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpResponse {
@@ -192,6 +195,19 @@ pub struct ControlContext {
     pub limiter: RequestLimiter,
 }
 
+enum PendingControl {
+    Ready(HttpResponse),
+    Status {
+        datapath: DatapathHandle,
+        max_clients: usize,
+    },
+    Reserve {
+        datapath: DatapathHandle,
+        requested: i64,
+        requester: IpAddr,
+    },
+}
+
 impl ControlContext {
     /// Limiter window follows `--master-announce-interval`.
     pub fn new(settings: Settings, maintenance: MaintenanceFlag, datapath: DatapathHandle) -> Self {
@@ -205,14 +221,22 @@ impl ControlContext {
         }
     }
 
+    #[cfg(test)]
     pub fn handle(&mut self, method: &str, raw_target: &str, peer: IpAddr) -> HttpResponse {
+        let pending = self.prepare(method, raw_target, peer);
+        execute_control(pending)
+    }
+
+    fn prepare(&mut self, method: &str, raw_target: &str, peer: IpAddr) -> PendingControl {
         let target = parse_target(raw_target);
         match route(method, &target) {
-            Route::NotFound => HttpResponse::status(404),
-            Route::MethodNotAllowed => HttpResponse::method_not_allowed(),
-            Route::Maintenance { password } => self.maintenance_endpoint(password.as_deref(), peer),
-            Route::Status => self.status_endpoint(peer),
-            Route::Request { clients } => self.request_endpoint(clients, peer),
+            Route::NotFound => PendingControl::Ready(HttpResponse::status(404)),
+            Route::MethodNotAllowed => PendingControl::Ready(HttpResponse::method_not_allowed()),
+            Route::Maintenance { password } => {
+                PendingControl::Ready(self.maintenance_endpoint(password.as_deref(), peer))
+            }
+            Route::Status => self.prepare_status(peer),
+            Route::Request { clients } => self.prepare_request(clients, peer),
         }
     }
 
@@ -234,36 +258,61 @@ impl ControlContext {
         HttpResponse::status(401)
     }
 
-    fn status_endpoint(&mut self, peer: IpAddr) -> HttpResponse {
+    fn prepare_status(&mut self, peer: IpAddr) -> PendingControl {
         if !self.limiter.allow(peer) {
-            return HttpResponse::status(429);
+            return PendingControl::Ready(HttpResponse::status(429));
         }
-        let mapping_count = self.datapath.control_count();
-        let max = self.settings.max_clients;
-        let free = max.saturating_sub(mapping_count);
-        HttpResponse::text(format!("{free} slots free.\n{mapping_count} slots in use.\n"))
+        PendingControl::Status {
+            datapath: self.datapath.clone(),
+            max_clients: self.settings.max_clients,
+        }
     }
 
-    fn request_endpoint(&mut self, clients: Option<ClientsParam>, peer: IpAddr) -> HttpResponse {
+    fn prepare_request(&mut self, clients: Option<ClientsParam>, peer: IpAddr) -> PendingControl {
         if !self.limiter.allow(peer) {
-            return HttpResponse::status(429);
+            return PendingControl::Ready(HttpResponse::status(429));
         }
         let requested = match clients {
-            Some(ClientsParam::Invalid) => return HttpResponse::status(400),
+            Some(ClientsParam::Invalid) => return PendingControl::Ready(HttpResponse::status(400)),
             Some(ClientsParam::Value(value)) => value,
             None => {
                 if self.maintenance.load() {
-                    return HttpResponse::status(503);
+                    return PendingControl::Ready(HttpResponse::status(503));
                 }
-                return HttpResponse::status(400);
+                return PendingControl::Ready(HttpResponse::status(400));
             }
         };
         if self.maintenance.load() {
-            return HttpResponse::status(503);
+            return PendingControl::Ready(HttpResponse::status(503));
         }
-        match self.datapath.reserve_lobby(requested, peer) {
+        PendingControl::Reserve {
+            datapath: self.datapath.clone(),
+            requested,
+            requester: peer,
+        }
+    }
+}
+
+fn execute_control(pending: PendingControl) -> HttpResponse {
+    match pending {
+        PendingControl::Ready(response) => response,
+        PendingControl::Status {
+            datapath,
+            max_clients,
+        } => {
+            let Some(mapping_count) = datapath.control_count() else {
+                return HttpResponse::status(503);
+            };
+            let free = max_clients.saturating_sub(mapping_count);
+            HttpResponse::text(format!("{free} slots free.\n{mapping_count} slots in use.\n"))
+        }
+        PendingControl::Reserve {
+            datapath,
+            requested,
+            requester,
+        } => match datapath.reserve_lobby(requested, requester) {
             Reservation::Granted(ids) => {
-                tracing::info!(target: "cncnet_server::server", "New V2 lobby from host {peer} with {requested} clients.");
+                tracing::info!(target: "cncnet_server::server", "New V2 lobby from host {requester} with {requested} clients.");
                 let body = format!(
                     "[{}]",
                     ids.iter().map(|id| id.to_string()).collect::<Vec<_>>().join(",")
@@ -271,9 +320,11 @@ impl ControlContext {
                 HttpResponse::text(body)
             }
             Reservation::InvalidCount => HttpResponse::status(400),
-            Reservation::Maintenance | Reservation::InsufficientCapacity => HttpResponse::status(503),
+            Reservation::Maintenance | Reservation::InsufficientCapacity | Reservation::Unavailable => {
+                HttpResponse::status(503)
+            }
             Reservation::RequesterLimit => HttpResponse::status(429),
-        }
+        },
     }
 }
 
@@ -448,6 +499,7 @@ async fn serve(
         }
     };
     let context = std::sync::Arc::new(std::sync::Mutex::new(context));
+    let rpc_limit = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CONTROL_RPCS));
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let mut connections = tokio::task::JoinSet::new();
     loop {
@@ -459,9 +511,10 @@ async fn serve(
                 match accepted {
                     Ok((stream, peer)) => {
                         let context = context.clone();
+                        let rpc_limit = rpc_limit.clone();
                         let shutdown = shutdown_rx.clone();
                         connections.spawn(async move {
-                            serve_connection(stream, peer, context, shutdown).await;
+                            serve_connection(stream, peer, context, rpc_limit, shutdown).await;
                         });
                     }
                     Err(err) => {
@@ -490,12 +543,14 @@ async fn serve_connection(
     stream: tokio::net::TcpStream,
     peer: SocketAddr,
     context: std::sync::Arc<std::sync::Mutex<ControlContext>>,
+    rpc_limit: std::sync::Arc<tokio::sync::Semaphore>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
     let peer_ip = peer_ip(peer);
     let service = service_fn(move |request: Request<Incoming>| {
         let context = context.clone();
-        async move { Ok::<_, Infallible>(handle_request(request, peer_ip, &context)) }
+        let rpc_limit = rpc_limit.clone();
+        async move { Ok::<_, Infallible>(handle_request(request, peer_ip, context, rpc_limit).await) }
     });
     let mut builder = hyper::server::conn::http1::Builder::new();
     builder
@@ -521,22 +576,41 @@ async fn serve_connection(
 }
 
 /// Handles one hyper request through the shared control context.
-fn handle_request(
+async fn handle_request(
     request: Request<Incoming>,
     peer_ip: IpAddr,
-    context: &std::sync::Mutex<ControlContext>,
+    context: std::sync::Arc<std::sync::Mutex<ControlContext>>,
+    rpc_limit: std::sync::Arc<tokio::sync::Semaphore>,
 ) -> Response<Full<Bytes>> {
     let method = request.method().as_str().to_string();
     let target = request.uri().to_string();
-    let mut guard = context.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let response = guard.handle(&method, &target, peer_ip);
+    let pending = {
+        let mut guard = context.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.prepare(&method, &target, peer_ip)
+    };
+    let response = match pending {
+        PendingControl::Ready(response) => response,
+        action => {
+            let Ok(Ok(_permit)) =
+                tokio::time::timeout(CONTROL_RPC_QUEUE_TIMEOUT, rpc_limit.acquire_owned()).await
+            else {
+                return build_reply(HttpResponse::status(503));
+            };
+            match tokio::task::spawn_blocking(move || execute_control(action)).await {
+                Ok(response) => response,
+                Err(err) => {
+                    tracing::error!(target: "cncnet_server::runtime", error = %err, "HTTP control task failed");
+                    HttpResponse::status(503)
+                }
+            }
+        }
+    };
     build_reply(response)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::Engine;
 
     fn control_with_v2_engine(
         settings: Settings,
@@ -548,23 +622,7 @@ mod tests {
         std::thread::spawn(move || {
             let mut engine = engine;
             while let Ok(control) = control_rx.recv() {
-                match control {
-                    crate::server::Control::Reserve {
-                        clients,
-                        requester,
-                        reply,
-                    } => {
-                        let reservation = engine.reserve(clients, requester);
-                        let _ = reply.send(reservation);
-                    }
-                    crate::server::Control::Count { reply } => {
-                        let _ = reply.send(engine.occupied());
-                    }
-                    crate::server::Control::ExpireAndCount { reply } => {
-                        let _ = reply.send(engine.expire(0));
-                    }
-                    crate::server::Control::Wake => {}
-                }
+                crate::server::HandlesControl::handle_control(&mut engine, control, 0);
             }
         });
         let context = ControlContext {
@@ -689,6 +747,72 @@ mod tests {
         assert!(
             result.is_ok(),
             "server returned error on clean shutdown: {result:?}"
+        );
+    }
+
+    #[test]
+    fn stalled_datapath_returns_503_without_blocking_maintenance() {
+        let port = free_tcp_port();
+        let settings = Settings {
+            name: "stalled-http".to_string(),
+            tunnel_v2_port: port,
+            maintenance_password: "pw".to_string(),
+            master_announce: false,
+            peer_to_peer: false,
+            announce_ipv4: false,
+            announce_ipv6: false,
+            ..Settings::default()
+        };
+        let (control_tx, control_rx) = std::sync::mpsc::channel::<crate::server::Control>();
+        let context = ControlContext {
+            settings,
+            maintenance: crate::engine::MaintenanceFlag::new(),
+            datapath: crate::server::DatapathHandle::from_sender(control_tx),
+            limiter: RequestLimiter::new(8, 60),
+        };
+        let server = start(context).expect("start HTTP server");
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut ready = false;
+        while std::time::Instant::now() < deadline {
+            if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                ready = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ready, "HTTP server did not start listening");
+
+        let status_thread = std::thread::spawn(move || {
+            raw_request(
+                port,
+                "GET /status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
+        });
+        let pending_control = control_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("status request should reach the control RPC");
+        assert!(matches!(pending_control, crate::server::Control::Count { .. }));
+        let started = std::time::Instant::now();
+        let maintenance = raw_request(
+            port,
+            "GET /maintenance/pw HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        let maintenance_elapsed = started.elapsed();
+        let status = status_thread.join().expect("status request thread");
+        drop(pending_control);
+        server.stop_and_join();
+
+        assert!(
+            maintenance.starts_with("HTTP/1.1 200"),
+            "maintenance failed: {maintenance}"
+        );
+        assert!(
+            status.starts_with("HTTP/1.1 503"),
+            "status should report unavailable: {status}"
+        );
+        assert!(
+            maintenance_elapsed < Duration::from_secs(1),
+            "maintenance was blocked by stalled status RPC for {maintenance_elapsed:?}"
         );
     }
 
