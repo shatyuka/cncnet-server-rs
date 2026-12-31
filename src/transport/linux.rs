@@ -10,6 +10,9 @@ use libc::{c_int, c_uint, mmsghdr, msghdr, pollfd, sockaddr_storage, socklen_t};
 
 use super::{DatagramSocket, RecvBatch, SendBatch};
 
+#[cfg(target_env = "musl")]
+const MSG_DONTWAIT: c_uint = libc::MSG_DONTWAIT as c_uint;
+#[cfg(not(target_env = "musl"))]
 const MSG_DONTWAIT: c_int = libc::MSG_DONTWAIT;
 
 pub struct Backend {
@@ -168,7 +171,7 @@ impl Backend {
                 self.fd,
                 self.send_mmsgs.as_mut_ptr(),
                 count as c_uint,
-                libc::MSG_DONTWAIT,
+                MSG_DONTWAIT,
             )
         };
         if n < 0 {
