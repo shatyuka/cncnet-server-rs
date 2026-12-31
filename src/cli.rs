@@ -1,7 +1,7 @@
 //! Command line interface.
 
 use clap::builder::BoolishValueParser;
-use clap::{ArgAction, Parser, value_parser};
+use clap::{ArgAction, Command, CommandFactory, FromArgMatches, Parser, value_parser};
 
 use crate::config::{
     DEFAULT_CLIENT_TIMEOUT, DEFAULT_IP_LIMIT, DEFAULT_MASTER_ANNOUNCE_INTERVAL, DEFAULT_MASTER_SERVER_URL,
@@ -19,12 +19,24 @@ pub enum CliOutcome {
 }
 
 pub fn parse(args: &[String]) -> Result<CliOutcome, String> {
-    parse_with(args, true)
+    parse_with_command(args, true, cli_command)
 }
 
-fn parse_with(args: &[String], check_ip_support: bool) -> Result<CliOutcome, String> {
+#[cfg(test)]
+fn parse_without_env(args: &[String], check_ip_support: bool) -> Result<CliOutcome, String> {
+    parse_with_command(args, check_ip_support, cli_command_without_env)
+}
+
+fn parse_with_command(
+    args: &[String],
+    check_ip_support: bool,
+    command: impl FnOnce() -> Command,
+) -> Result<CliOutcome, String> {
     let argv = std::iter::once("cncnet-server".to_string()).chain(args.iter().cloned());
-    let cli = match Cli::try_parse_from(argv) {
+    let cli = match command()
+        .try_get_matches_from(argv)
+        .and_then(|matches| Cli::from_arg_matches(&matches))
+    {
         Ok(cli) => cli,
         Err(err) => {
             return match err.kind() {
@@ -249,6 +261,70 @@ struct Cli {
     local_ip_exempt: bool,
 }
 
+const ENV_VARS: &[(&str, &str)] = &[
+    ("name", "CNCNET_NAME"),
+    ("port", "CNCNET_PORT"),
+    ("tunnel_v2", "CNCNET_TUNNEL_V2"),
+    ("tunnel_v2_port", "CNCNET_TUNNEL_V2_PORT"),
+    ("tunnel_v3", "CNCNET_TUNNEL_V3"),
+    ("tunnel_v3_port", "CNCNET_TUNNEL_V3_PORT"),
+    ("tunnel_v4", "CNCNET_TUNNEL_V4"),
+    ("tunnel_v4_port", "CNCNET_TUNNEL_V4_PORT"),
+    ("matchmaking_max_clients", "CNCNET_MATCHMAKING_MAX_CLIENTS"),
+    ("matchmaking_client_timeout", "CNCNET_MATCHMAKING_CLIENT_TIMEOUT"),
+    ("matchmaking_ip_limit", "CNCNET_MATCHMAKING_IP_LIMIT"),
+    (
+        "matchmaking_max_relay_bytes",
+        "CNCNET_MATCHMAKING_MAX_RELAY_BYTES",
+    ),
+    ("max_clients", "CNCNET_MAX_CLIENTS"),
+    ("master_announce", "CNCNET_MASTER_ANNOUNCE"),
+    ("master_password", "CNCNET_MASTER_PASSWORD"),
+    ("maintenance_password", "CNCNET_MAINTENANCE_PASSWORD"),
+    ("master_server_url", "CNCNET_MASTER_SERVER_URL"),
+    ("ip_limit", "CNCNET_IP_LIMIT"),
+    ("peer_to_peer", "CNCNET_PEER_TO_PEER"),
+    ("log_level", "CNCNET_LOG_LEVEL"),
+    ("announce_ipv6", "CNCNET_ANNOUNCE_IPV6"),
+    ("announce_ipv4", "CNCNET_ANNOUNCE_IPV4"),
+    ("max_packet_size", "CNCNET_MAX_PACKET_SIZE"),
+    ("max_pings_global", "CNCNET_MAX_PINGS_GLOBAL"),
+    ("max_pings_per_ip", "CNCNET_MAX_PINGS_PER_IP"),
+    ("master_announce_interval", "CNCNET_MASTER_ANNOUNCE_INTERVAL"),
+    ("client_timeout", "CNCNET_CLIENT_TIMEOUT"),
+    ("local_ip_exempt", "CNCNET_LOCAL_IP_EXEMPT"),
+];
+
+fn cli_command() -> Command {
+    let mut command = Cli::command();
+    for (id, env) in ENV_VARS {
+        command = command.mut_arg(*id, |arg| {
+            let arg = arg.env(*env);
+            if *id == "master_password" || *id == "maintenance_password" {
+                arg.hide_env_values(true)
+            } else {
+                arg
+            }
+        });
+    }
+    // Empty variables are treated as unset so wrappers can expose optional vars safely.
+    for (id, env) in ENV_VARS {
+        if std::env::var_os(env).is_some_and(|value| value.is_empty()) {
+            command = command.mut_arg(*id, |arg| arg.env(None::<&'static str>));
+        }
+    }
+    command
+}
+
+#[cfg(test)]
+fn cli_command_without_env() -> Command {
+    let mut command = cli_command();
+    for (id, _) in ENV_VARS {
+        command = command.mut_arg(*id, |arg| arg.env(None::<&'static str>));
+    }
+    command
+}
+
 impl From<Cli> for Settings {
     fn from(cli: Cli) -> Self {
         let base_port = cli.port;
@@ -305,10 +381,9 @@ fn ipv4_supported() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn run(items: &[&str]) -> Result<Settings, String> {
         let args: Vec<String> = items.iter().map(|s| s.to_string()).collect();
-        match parse_with(&args, false)? {
+        match parse_without_env(&args, false)? {
             CliOutcome::Run(settings) => Ok(settings),
             CliOutcome::Help(_) | CliOutcome::Version(_) => Err("not a run outcome".to_string()),
         }
@@ -639,6 +714,21 @@ mod tests {
             ])
             .is_ok()
         );
+    }
+
+    #[test]
+    fn env_mapping_covers_all_cli_arguments() {
+        let cli_ids: std::collections::BTreeSet<String> = Cli::command()
+            .get_arguments()
+            .map(|arg| arg.get_id().as_str().to_string())
+            .collect();
+        let env_ids: std::collections::BTreeSet<String> =
+            ENV_VARS.iter().map(|(id, _)| (*id).to_string()).collect();
+        assert_eq!(env_ids, cli_ids);
+        assert_eq!(env_ids.len(), ENV_VARS.len());
+        assert!(!env_ids.contains("help"));
+        assert!(!env_ids.contains("version"));
+        assert!(ENV_VARS.iter().all(|(_, name)| !name.contains("STUN_PORT")));
     }
 
     #[test]

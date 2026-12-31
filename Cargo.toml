@@ -11,7 +11,7 @@ name = "cncnet-server"
 path = "src/main.rs"
 
 [dependencies]
-clap = { version = "4", features = ["std", "help", "usage", "error-context", "cargo", "derive"] }
+clap = { version = "4", features = ["std", "help", "usage", "error-context", "cargo", "derive", "env"] }
 socket2 = { version = "0.6.7", features = ["all"] }
 getrandom = "0.4"
 sha1 = { version = "0.10", default-features = false }
