@@ -1,0 +1,6 @@
+/target/
+/.agents/
+/.git/
+/.github/
+*.log
+.DS_Store

@@ -1,0 +1,37 @@
+services:
+  cncnet-server:
+    build:
+      context: .
+      args:
+        http_proxy: ${http_proxy:-}
+        https_proxy: ${https_proxy:-}
+    image: cncnet-server:latest
+    container_name: cncnet-server
+    restart: unless-stopped
+    command:
+      - --name
+      - ${SERVER_NAME:-CnCNet Server}
+      - --log-level
+      - ${LOG_LEVEL:-info}
+      - --master-announce
+      - ${MASTER_ANNOUNCE:-false}
+      - --tunnel-v4
+      - ${TUNNEL_V4:-false}
+    ports:
+      - "${PORT_V2:-50000}:50000/udp"
+      - "${PORT_V2:-50000}:50000/tcp"
+      - "${PORT_V3:-50001}:50001/udp"
+      - "${PORT_V4:-50002}:50002/udp"
+      - "${STUN_PORT:-3478}:3478/udp"
+    stop_grace_period: 15s
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:50000/status"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 3s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

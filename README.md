@@ -60,3 +60,28 @@ cncnet-server --name "My Server"
 ## License
 
 This project is licensed under the GNU General Public License v3.0. See [LICENSE](LICENSE) for details.
+
+## Docker
+
+Build and run with Docker Compose:
+
+```sh
+docker compose up -d --build
+```
+
+The compose file publishes V2 UDP/TCP 50000, V3 UDP 50001 and STUN UDP 3478, and maps V4 matchmaking UDP 50002. It also sets a health check against the V2 HTTP `/status` endpoint.
+
+Environment variables:
+
+- `SERVER_NAME`: server name passed to `--name` (default `CnCNet Server`)
+- `LOG_LEVEL`: log level (default `info`)
+- `MASTER_ANNOUNCE`: enable master heartbeats (default `false`)
+- `TUNNEL_V4`: enable V4 matchmaking (default `false`)
+- `PORT_V2`, `PORT_V3`, `PORT_V4`, `STUN_PORT`: host ports (defaults `50000`, `50001`, `50002`, `3478`)
+
+The image builds with Alpine and runs as a non-root user. To build without Compose:
+
+```sh
+docker build -t cncnet-server .
+docker run -d --name cncnet-server -p 50000:50000/udp -p 50000:50000/tcp -p 50001:50001/udp -p 50002:50002/udp -p 3478:3478/udp cncnet-server
+```
