@@ -24,5 +24,6 @@ USER cncnet
 
 EXPOSE 50000/udp 50000/tcp 50001/udp 50002/udp 3478/udp
 
+ENV CNCNET_NAME="CnCNet Server"
+
 ENTRYPOINT ["cncnet-server"]
-CMD ["--name", "CnCNet Server"]

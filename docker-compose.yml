@@ -8,28 +8,15 @@ services:
     image: cncnet-server:latest
     container_name: cncnet-server
     restart: unless-stopped
-    command:
-      - --name
-      - ${SERVER_NAME:-CnCNet Server}
-      - --log-level
-      - ${LOG_LEVEL:-info}
-      - --master-announce
-      - ${MASTER_ANNOUNCE:-false}
-      - --tunnel-v4
-      - ${TUNNEL_V4:-false}
+    env_file:
+      - .env
     ports:
-      - "${PORT_V2:-50000}:50000/udp"
-      - "${PORT_V2:-50000}:50000/tcp"
-      - "${PORT_V3:-50001}:50001/udp"
-      - "${PORT_V4:-50002}:50002/udp"
-      - "${STUN_PORT:-3478}:3478/udp"
+      - "${CNCNET_TUNNEL_V2_PORT:-50000}:${CNCNET_TUNNEL_V2_PORT:-50000}/udp"
+      - "${CNCNET_TUNNEL_V2_PORT:-50000}:${CNCNET_TUNNEL_V2_PORT:-50000}/tcp"
+      - "${CNCNET_TUNNEL_V3_PORT:-50001}:${CNCNET_TUNNEL_V3_PORT:-50001}/udp"
+      - "${CNCNET_TUNNEL_V4_PORT:-50002}:${CNCNET_TUNNEL_V4_PORT:-50002}/udp"
+      - "3478:3478/udp"
     stop_grace_period: 15s
-    healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:50000/status"]
-      interval: 10s
-      timeout: 3s
-      retries: 3
-      start_period: 3s
     logging:
       driver: json-file
       options:
